@@ -51,17 +51,17 @@ private const val CS3_CODE_PREFIX = "CS3::"
 private const val LOAD_TIMEOUT_MS = 25_000L
 private const val LOADLINKS_TIMEOUT_MS = 60_000L
 
-internal actual object CloudStreamBridge {
+internal object CloudStreamBridge {
     private val loadedApis = ConcurrentHashMap<String, List<MainAPI>>()
     private val loadedPlugins = ConcurrentHashMap<String, Any>()
     private val defaultMainUrls = Collections.synchronizedMap(IdentityHashMap<MainAPI, String>())
 
-    actual fun isSupported(): Boolean = true
+    fun isSupported(): Boolean = true
 
-    actual fun isCloudStreamScraper(scraper: PluginScraper): Boolean =
+    fun isCloudStreamScraper(scraper: PluginScraper): Boolean =
         scraper.code.startsWith(CS3_CODE_PREFIX)
 
-    actual suspend fun openPluginSettings(scraper: PluginScraper): CloudStreamSettingsOutcome {
+    suspend fun openPluginSettings(scraper: PluginScraper): CloudStreamSettingsOutcome {
         val context = PluginStorage.appContext
             ?: return CloudStreamSettingsOutcome.Error("Android Context not initialized")
         ensureHostContext(context)
@@ -165,7 +165,7 @@ internal actual object CloudStreamBridge {
         return CloudStreamSettingsOutcome.OpenFallbackDialog(layout.toString())
     }
 
-    actual suspend fun tryFetchCloudStreamRepo(
+    suspend fun tryFetchCloudStreamRepo(
         manifestUrl: String,
         payload: String,
         previousScrapers: Map<String, PluginScraper>,
@@ -288,7 +288,7 @@ internal actual object CloudStreamBridge {
         repoItem to scrapers
     }
 
-    actual suspend fun executeCloudStreamScraper(
+    suspend fun executeCloudStreamScraper(
         scraper: PluginScraper,
         tmdbId: String,
         mediaType: String,
@@ -384,7 +384,6 @@ internal actual object CloudStreamBridge {
         AcraApplication.context = appCtx
         CloudStreamApp.context = appCtx
         com.lagradost.api.setContext(java.lang.ref.WeakReference(appCtx))
-        com.lagradost.api.setCtx(java.lang.ref.WeakReference(appCtx))
         val act = (context as? android.app.Activity)
             ?: PluginStorage.activityRef?.get()
         act?.takeUnless { it.isFinishing || it.isDestroyed }?.let {

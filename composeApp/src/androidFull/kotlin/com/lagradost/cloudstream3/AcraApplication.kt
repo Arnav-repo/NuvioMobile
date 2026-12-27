@@ -5,7 +5,6 @@ package com.lagradost.cloudstream3
 import android.app.Activity
 import android.content.Context
 import com.lagradost.api.setContext
-import com.lagradost.api.setCtx
 import com.lagradost.cloudstream3.utils.DataStore
 import com.lagradost.cloudstream3.utils.DataStore.getKeyUnchecked
 import com.lagradost.cloudstream3.utils.DataStore.removeKey
@@ -27,7 +26,6 @@ open class AcraApplication {
                 CloudStreamApp.context = value
                 if (value != null) {
                     setContext(WeakReference(value))
-                    setCtx(WeakReference(value))
                 }
             }
 
@@ -42,7 +40,6 @@ open class AcraApplication {
             CommonActivity.activity = activity
             if (activity != null) {
                 setContext(WeakReference(activity))
-                setCtx(WeakReference(activity))
             }
         }
 
