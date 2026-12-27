@@ -394,6 +394,25 @@ fun PluginsSettingsPageContent(
                             if (scraper.hasSettings) {
                                 IconButton(onClick = {
                                     coroutineScope.launch {
+                                        if (CloudStreamBridge.isCloudStreamScraper(scraper)) {
+                                            when (val outcome = CloudStreamBridge.openPluginSettings(scraper)) {
+                                                CloudStreamSettingsOutcome.OpenedNative -> Unit
+                                                is CloudStreamSettingsOutcome.OpenFallbackDialog -> {
+                                                    configuringScraper = scraper
+                                                    configuringLayout = outcome.layoutJson
+                                                }
+                                                is CloudStreamSettingsOutcome.Error -> {
+                                                    testResults[scraper.id] = listOf(
+                                                        PluginRuntimeResult(
+                                                            title = outcome.message,
+                                                            name = outcome.message,
+                                                            url = "about:settings",
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                            return@launch
+                                        }
                                         val layout = PluginRuntime.getPluginSettingsLayout(scraper.code, scraper.id)
                                         if (layout != null) {
                                             configuringScraper = scraper
@@ -444,10 +463,11 @@ fun PluginsSettingsPageContent(
                                         testResults[scraper.id] = results
                                     }
                                     .onFailure { error ->
+                                        val detail = error.message?.takeIf { it.isNotBlank() } ?: testFailedDefault
                                         testResults[scraper.id] = listOf(
                                             PluginRuntimeResult(
-                                                title = testErrorTitle,
-                                                name = error.message ?: testFailedDefault,
+                                                title = detail,
+                                                name = detail,
                                                 url = "about:error",
                                             ),
                                         )
@@ -483,7 +503,7 @@ fun PluginsSettingsPageContent(
                                         text = result.title,
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
+                                        maxLines = 8,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(

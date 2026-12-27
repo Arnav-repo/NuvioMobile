@@ -6,7 +6,9 @@ on:
     branches:
       - cmp-rewrite
     paths:
-      - "nuvio-mobile-cloudstream-patch.zip"
+      - "composeApp/**"
+      - "androidApp/**"
+      - "settings.gradle.kts"
       - ".github/workflows/build-nuvio-cs3-apk.yml"
 
 permissions:
@@ -37,9 +39,6 @@ jobs:
           else
             touch local.properties
           fi
-
-      - name: Apply NuvioTV CloudStream Patch
-        run: unzip -o nuvio-mobile-cloudstream-patch.zip
 
       - name: Build Full Debug APK
         run: ./gradlew :androidApp:assembleFullDebug --stacktrace

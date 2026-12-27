@@ -397,6 +397,18 @@ actual object PluginRepository {
             mediaType = mediaType,
         )
 
+        if (CloudStreamBridge.isCloudStreamScraper(scraper)) {
+            return runCatching {
+                CloudStreamBridge.executeCloudStreamScraper(
+                    scraper = scraper,
+                    tmdbId = resolvedTmdbId,
+                    mediaType = mediaType,
+                    season = season,
+                    episode = episode,
+                )
+            }
+        }
+
         return runCatching {
             PluginRuntime.executePlugin(
                 code = scraper.code,
@@ -429,7 +441,27 @@ actual object PluginRepository {
     ): Pair<PluginRepositoryItem, List<PluginScraper>> {
         val storageProfileId = currentProfileId
         return withContext(Dispatchers.Default) {
-            val payload = httpGetText(manifestUrl)
+            val isDirectCs3 = manifestUrl.substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true)
+            val payload = if (isDirectCs3) "" else httpGetText(manifestUrl)
+            if (CloudStreamBridge.isSupported()) {
+                val cs3Repo = CloudStreamBridge.tryFetchCloudStreamRepo(
+                    manifestUrl = manifestUrl,
+                    payload = payload,
+                    previousScrapers = previousScrapers,
+                    httpGetText = ::httpGetText,
+                )
+                if (cs3Repo != null) {
+                    cs3Repo.second.forEach { csScraper ->
+                        PluginStorage.saveScraperCode(
+                            profileId = storageProfileId,
+                            scraperId = csScraper.id,
+                            code = csScraper.code,
+                            overwrite = true,
+                        )
+                    }
+                    return@withContext cs3Repo
+                }
+            }
             val manifest = PluginManifestParser.parse(payload)
             val baseUrl = manifestUrl.substringBefore("?").removeSuffix("/manifest.json")
 
@@ -683,7 +715,7 @@ actual object PluginRepository {
         val withoutFragment = normalizedScheme.substringBefore("#")
         val query = withoutFragment.substringAfter("?", "")
         val path = withoutFragment.substringBefore("?").trimEnd('/')
-        val manifestPath = if (path.endsWith("/manifest.json")) path else "$path/manifest.json"
+        val manifestPath = if (path.endsWith(".json", ignoreCase = true) || path.endsWith(".cs3", ignoreCase = true)) path else "$path/manifest.json"
         return if (query.isEmpty()) manifestPath else "$manifestPath?$query"
     }
 

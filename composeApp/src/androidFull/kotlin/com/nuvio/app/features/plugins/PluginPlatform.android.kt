@@ -1,19 +1,59 @@
 package com.nuvio.app.features.plugins
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Bundle
+import java.lang.ref.WeakReference
 
 internal object PluginStorage {
     private const val preferencesName = "nuvio_plugins"
     private const val pluginsStateKey = "plugins_state"
     private const val scraperCodeDirectoryName = "nuvio_plugin_scrapers"
 
+    internal var appContext: Context? = null
+        private set
+    internal var activityRef: WeakReference<Activity>? = null
+        private set
+    private var lifecycleRegistered = false
+
     private var preferences: SharedPreferences? = null
     private var scraperCodeStore: PluginScraperCodeFileStore? = null
 
     fun initialize(context: Context) {
-        preferences = context.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
-        scraperCodeStore = PluginScraperCodeFileStore(context.filesDir.resolve(scraperCodeDirectoryName))
+        val app = context.applicationContext
+        appContext = app
+        if (context is Activity) {
+            activityRef = WeakReference(context)
+        }
+        if (!lifecycleRegistered && app is Application) {
+            lifecycleRegistered = true
+            app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                    activityRef = WeakReference(activity)
+                }
+
+                override fun onActivityStarted(activity: Activity) {
+                    activityRef = WeakReference(activity)
+                }
+
+                override fun onActivityResumed(activity: Activity) {
+                    activityRef = WeakReference(activity)
+                }
+
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) {
+                    if (activityRef?.get() === activity) {
+                        activityRef = null
+                    }
+                }
+            })
+        }
+        preferences = app.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+        scraperCodeStore = PluginScraperCodeFileStore(app.filesDir.resolve(scraperCodeDirectoryName))
     }
 
     fun loadState(profileId: Int): String? =
