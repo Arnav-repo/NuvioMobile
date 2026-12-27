@@ -5,6 +5,15 @@ internal object CloudStreamBridge {
 
     fun isCloudStreamScraper(scraper: PluginScraper): Boolean = false
 
+    fun setSettingsSupportListener(listener: (String, Boolean) -> Unit) = Unit
+
+    fun resolveCachedSettingsFlags(scrapers: List<PluginScraper>): Map<String, Boolean> = emptyMap()
+
+    suspend fun probeMissingSettingsSupport(
+        scrapers: List<PluginScraper>,
+        onBatchUpdated: suspend (Map<String, Boolean>) -> Unit,
+    ) = Unit
+
     suspend fun httpGetTextWithDoh(url: String): String =
         error("CloudStream extensions are not supported on iOS")
 

@@ -1,6 +1,7 @@
 package com.nuvio.app.features.plugins
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.AssetManager
 import android.content.res.Resources
 import android.os.Build
@@ -29,6 +30,8 @@ import com.lagradost.cloudstream3.metaproviders.TmdbLink
 import com.lagradost.cloudstream3.metaproviders.TmdbProvider
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import com.lagradost.cloudstream3.plugins.Plugin
+import com.lagradost.cloudstream3.plugins.PluginData
+import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.DrmExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -43,6 +46,8 @@ import com.nuvio.app.features.tmdb.TmdbSettingsRepository
 import dalvik.system.DexClassLoader
 import java.io.File
 import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.Security
 import java.util.Collections
@@ -51,6 +56,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cache
@@ -66,6 +78,8 @@ import org.json.JSONObject
 
 private const val TAG = "NuvioCloudStream"
 private const val CS3_CODE_PREFIX = "CS3::"
+private const val PROBE_PREFS_NAME = "cs3_settings_probe_v1"
+private const val PROBE_CONCURRENCY = 6
 private const val LOAD_TIMEOUT_MS = 25_000L
 private const val LOADLINKS_TIMEOUT_MS = 60_000L
 private const val CS3_FALLBACK_TMDB_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
@@ -74,10 +88,17 @@ private val IMDB_ID_REGEX = Regex("(tt\\d{5,})", RegexOption.IGNORE_CASE)
 internal object CloudStreamBridge {
     private val loadedApis = ConcurrentHashMap<String, List<MainAPI>>()
     private val loadedPlugins = ConcurrentHashMap<String, Any>()
+    private val loadErrors = ConcurrentHashMap<String, Throwable>()
     private val defaultMainUrls = Collections.synchronizedMap(IdentityHashMap<MainAPI, String>())
+    private val downloadLocks = ConcurrentHashMap<String, Any>()
+    private var settingsSupportCallback: ((String, Boolean) -> Unit)? = null
 
     @Volatile
     private var sharedHttpClient: OkHttpClient? = null
+
+    fun setSettingsSupportListener(listener: (String, Boolean) -> Unit) {
+        settingsSupportCallback = listener
+    }
 
     fun isSupported(): Boolean = true
 
@@ -87,6 +108,87 @@ internal object CloudStreamBridge {
     suspend fun httpGetTextWithDoh(url: String): String = withContext(Dispatchers.IO) {
         PluginStorage.appContext?.let(::ensureHostContext)
         httpGetSimple(url)
+    }
+
+    fun resolveCachedSettingsFlags(scrapers: List<PluginScraper>): Map<String, Boolean> {
+        val context = PluginStorage.appContext ?: return emptyMap()
+        val updates = mutableMapOf<String, Boolean>()
+        for (scraper in scrapers) {
+            if (!isCloudStreamScraper(scraper)) continue
+            val descriptor = parseDescriptor(scraper)
+            if (!descriptor.cs3Url.startsWith("http://") && !descriptor.cs3Url.startsWith("https://")) {
+                if (scraper.hasSettings) {
+                    updates[scraper.id] = false
+                }
+                continue
+            }
+            val actual = resolveCachedHasSettings(
+                context = context,
+                descriptor = descriptor,
+            )
+            if (scraper.hasSettings != actual) {
+                updates[scraper.id] = actual
+            }
+        }
+        return updates
+    }
+
+    suspend fun probeMissingSettingsSupport(
+        scrapers: List<PluginScraper>,
+        onBatchUpdated: suspend (Map<String, Boolean>) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val context = PluginStorage.appContext ?: return@withContext
+        ensureHostContext(context)
+        val probePrefs = context.getSharedPreferences(PROBE_PREFS_NAME, Context.MODE_PRIVATE)
+
+        val pending = scrapers
+            .filter { isCloudStreamScraper(it) }
+            .map { it to parseDescriptor(it) }
+            .filter { (_, descriptor) ->
+                (descriptor.cs3Url.startsWith("http://") || descriptor.cs3Url.startsWith("https://")) &&
+                    !probePrefs.contains(probePrefKey(descriptor.cs3Url, descriptor.version))
+            }
+            .sortedByDescending { (scraper, _) -> scraper.enabled }
+
+        if (pending.isEmpty()) return@withContext
+
+        val semaphore = Semaphore(PROBE_CONCURRENCY)
+        val batchMutex = Mutex()
+        val pendingUpdates = mutableMapOf<String, Boolean>()
+        var lastFlushMs = System.currentTimeMillis()
+
+        coroutineScope {
+            pending.map { (scraper, descriptor) ->
+                async {
+                    semaphore.withPermit {
+                        val supported = runCatching {
+                            probeOrInspectCs3(context, descriptor)
+                        }.getOrNull() ?: return@withPermit
+
+                        val toEmit: Map<String, Boolean>? = batchMutex.withLock {
+                            if (scraper.hasSettings != supported) {
+                                pendingUpdates[scraper.id] = supported
+                            }
+                            val now = System.currentTimeMillis()
+                            if (pendingUpdates.size >= 10 || (pendingUpdates.isNotEmpty() && now - lastFlushMs >= 450L)) {
+                                lastFlushMs = now
+                                pendingUpdates.toMap().also { pendingUpdates.clear() }
+                            } else {
+                                null
+                            }
+                        }
+                        if (!toEmit.isNullOrEmpty()) {
+                            onBatchUpdated(toEmit)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val remaining = batchMutex.withLock { pendingUpdates.toMap().also { pendingUpdates.clear() } }
+        if (remaining.isNotEmpty()) {
+            onBatchUpdated(remaining)
+        }
     }
 
     suspend fun openPluginSettings(scraper: PluginScraper): CloudStreamSettingsOutcome {
@@ -115,6 +217,8 @@ internal object CloudStreamBridge {
         val nativeCallback = extractOpenSettingsCallback(pluginObj)
 
         if (nativeCallback != null) {
+            saveProbeCache(context, descriptor.cs3Url, descriptor.version, true)
+            settingsSupportCallback?.invoke(scraper.id, true)
             return withContext(Dispatchers.Main) {
                 val activity = PluginStorage.activityRef?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
                     ?: return@withContext CloudStreamSettingsOutcome.Error("Android Activity not available")
@@ -131,66 +235,17 @@ internal object CloudStreamBridge {
             }
         }
 
-        val loadedApiList = apisResult.getOrNull().orEmpty()
-        if (apisResult.isFailure && loadedApiList.isEmpty() && pluginObj == null) {
-            val err = apisResult.exceptionOrNull()
+        val loadErr = loadErrors[cacheKey] ?: apisResult.exceptionOrNull()
+        if (loadErr != null) {
+            Log.w(TAG, "Extension load failed when opening settings for ${scraper.name}", loadErr)
             return CloudStreamSettingsOutcome.Error(
-                "Failed to load extension: ${err?.message ?: err?.javaClass?.simpleName ?: "Unknown error"}"
+                "Failed to load ${scraper.name}: ${loadErr.javaClass.simpleName}: ${loadErr.message?.take(140) ?: "Unknown error"}"
             )
         }
 
-        val primaryApi = loadedApiList.firstOrNull()
-        val defaultUrl = primaryApi?.let { defaultMainUrls[it] ?: it.mainUrl }
-            ?.takeIf { it.isNotBlank() }
-        val langLabel = scraper.contentLanguage.joinToString(", ").ifBlank { "All" }
-        val typesLabel = scraper.supportedTypes.joinToString(", ").ifBlank { "movie, tv" }
-
-        val layout = JSONArray().apply {
-            put(JSONObject().apply {
-                put("type", "header")
-                put("label", "Provider Info")
-            })
-            put(JSONObject().apply {
-                put("type", "info")
-                put(
-                    "label",
-                    buildString {
-                        append("Name: ${scraper.name}\n")
-                        append("Version: ${scraper.version}\n")
-                        append("Languages: $langLabel\n")
-                        append("Types: $typesLabel")
-                        if (defaultUrl != null) {
-                            append("\nDefault URL: $defaultUrl")
-                        }
-                    }
-                )
-            })
-            put(JSONObject().apply {
-                put("type", "header")
-                put("label", "Provider Settings")
-            })
-            put(JSONObject().apply {
-                put("type", "text")
-                put("key", "mainUrlOverride")
-                put("label", "Custom Domain / Base URL")
-                put("placeholder", defaultUrl ?: "https://example.com")
-                put(
-                    "description",
-                    "Override the provider's base URL if the default domain is blocked. Leave blank to use the default."
-                )
-            })
-            put(JSONObject().apply {
-                put("type", "toggle")
-                put("key", "forceReloadOnNextRun")
-                put("label", "Reload Extension on Next Run")
-                put("defaultValue", false)
-                put(
-                    "description",
-                    "Re-download and reload the .cs3 package the next time this provider is used."
-                )
-            })
-        }
-        return CloudStreamSettingsOutcome.OpenFallbackDialog(layout.toString())
+        saveProbeCache(context, descriptor.cs3Url, descriptor.version, false)
+        settingsSupportCallback?.invoke(scraper.id, false)
+        return CloudStreamSettingsOutcome.Error("${scraper.name} has no configurable settings in CloudStream.")
     }
 
     suspend fun tryFetchCloudStreamRepo(
@@ -199,7 +254,8 @@ internal object CloudStreamBridge {
         previousScrapers: Map<String, PluginScraper>,
         httpGetText: suspend (String) -> String,
     ): Pair<PluginRepositoryItem, List<PluginScraper>>? = withContext(Dispatchers.IO) {
-        PluginStorage.appContext?.let(::ensureHostContext)
+        val context = PluginStorage.appContext
+        context?.let(::ensureHostContext)
 
         val cleanUrl = manifestUrl.substringBefore("?").substringBefore("#")
         if (cleanUrl.endsWith(".cs3", ignoreCase = true)) {
@@ -207,7 +263,11 @@ internal object CloudStreamBridge {
             val cleanId = fileName.lowercase().replace(Regex("[^a-z0-9._-]+"), "_")
             val scraperId = "${manifestUrl.lowercase()}:cs3:$cleanId"
             val previous = previousScrapers[scraperId]
-            val descriptor = "$CS3_CODE_PREFIX$manifestUrl||$fileName||1"
+            val descriptorStr = "$CS3_CODE_PREFIX$manifestUrl||$fileName||1"
+            val hasSettings = resolveCachedHasSettings(
+                context = context,
+                descriptor = Descriptor(manifestUrl, fileName, "1"),
+            )
             val scraper = PluginScraper(
                 id = scraperId,
                 repositoryUrl = manifestUrl,
@@ -218,11 +278,11 @@ internal object CloudStreamBridge {
                 supportedTypes = listOf("movie", "tv"),
                 enabled = previous?.enabled ?: true,
                 manifestEnabled = true,
-                hasSettings = true,
+                hasSettings = hasSettings,
                 logo = null,
                 contentLanguage = emptyList(),
                 formats = listOf("cs3"),
-                code = descriptor,
+                code = descriptorStr,
             )
             val repoItem = PluginRepositoryItem(
                 manifestUrl = manifestUrl,
@@ -287,23 +347,29 @@ internal object CloudStreamBridge {
             val scraperId = "${manifestUrl.lowercase()}:cs3:$cleanId"
             val previous = previousScrapers[scraperId]
             val types = mapTvTypes(entry.tvTypes)
-            val descriptor = "$CS3_CODE_PREFIX${entry.url}||${entry.internalName}||${entry.version}"
+            val entryName = entry.internalName.ifBlank { entry.name }
+            val entryVersion = entry.version.toString()
+            val descriptorStr = "$CS3_CODE_PREFIX${entry.url}||${entry.internalName}||$entryVersion"
+            val hasSettings = resolveCachedHasSettings(
+                context = context,
+                descriptor = Descriptor(entry.url, entryName, entryVersion),
+            )
 
             PluginScraper(
                 id = scraperId,
                 repositoryUrl = manifestUrl,
                 name = entry.name.ifBlank { entry.internalName },
                 description = entry.description.ifBlank { "CloudStream extension (.cs3)" },
-                version = entry.version.toString(),
+                version = entryVersion,
                 filename = entry.url,
                 supportedTypes = types,
                 enabled = previous?.enabled ?: (entry.status != 0),
                 manifestEnabled = entry.status != 0,
-                hasSettings = true,
+                hasSettings = hasSettings,
                 logo = sanitizeIconUrl(entry.iconUrl),
                 contentLanguage = entry.language?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList(),
                 formats = listOf("cs3"),
-                code = descriptor,
+                code = descriptorStr,
             )
         }
 
@@ -653,16 +719,16 @@ internal object CloudStreamBridge {
         scraperId: String,
         trace: MutableList<String>,
     ): List<MainAPI> {
-        val cacheKey = "$internalName::$version::${sha256Short(cs3Url)}"
-        val extDir = File(context.filesDir, "cloudstream_extensions").apply { mkdirs() }
+        val cacheKey = cacheKeyFor(cs3Url, internalName, version)
+        val cs3File = cs3CacheFile(context, cacheKey)
         val optDir = File(context.codeCacheDir, "cloudstream_odex").apply { mkdirs() }
-        val cs3File = File(extDir, "${cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.cs3")
 
         val savedSettings = readScraperSettings(scraperId)
         val shouldForceReload = savedSettings?.optBoolean("forceReloadOnNextRun", false) == true
         if (shouldForceReload) {
             loadedApis.remove(cacheKey)
             loadedPlugins.remove(cacheKey)
+            loadErrors.remove(cacheKey)
             if (cs3File.exists()) {
                 runCatching { cs3File.setWritable(true) }
                 cs3File.delete()
@@ -680,7 +746,19 @@ internal object CloudStreamBridge {
             cs3File.delete()
             loadedApis.remove(cacheKey)
             loadedPlugins.remove(cacheKey)
+            loadErrors.remove(cacheKey)
             trace += "purgedCorruptCs3"
+        }
+
+        loadedPlugins[cacheKey]?.let { cachedPlugin ->
+            if (cachedPlugin is Plugin && cachedPlugin.registeredMainAPIs.isNotEmpty()) {
+                val liveApis = APIHolder.allProviders.withLock {
+                    cachedPlugin.registeredMainAPIs.filter { it in APIHolder.allProviders }
+                }
+                applyScraperOverrides(liveApis, scraperId)
+                trace += "cached=${liveApis.size}"
+                return liveApis
+            }
         }
 
         loadedApis[cacheKey]?.let { cached ->
@@ -715,14 +793,17 @@ internal object CloudStreamBridge {
             CloudStreamBridge::class.java.classLoader,
         )
 
-        val beforeProviders = APIHolder.allProviders.toSet()
+        val beforeProviders = APIHolder.allProviders.withLock { APIHolder.allProviders.toSet() }
         val beforeExtractors = extractorApis.toSet()
 
+        loadErrors.remove(cacheKey)
+        var loadError: Throwable? = null
         val loadedInstance: Any? = pluginClassName?.let { className ->
             try {
                 val clazz = loader.loadClass(className)
                 clazz.getDeclaredConstructor().newInstance()
             } catch (t: Throwable) {
+                loadError = t
                 trace += "instErr=${t.javaClass.simpleName}:${t.message?.take(120)}"
                 Log.w(TAG, "Failed instantiating pluginClassName=$className", t)
                 null
@@ -734,6 +815,16 @@ internal object CloudStreamBridge {
         if (loadedInstance != null) {
             loadedPlugins[cacheKey] = loadedInstance
             trace += "type=${loadedInstance.javaClass.superclass?.simpleName}"
+            PluginManager.registerLoadedPlugin(
+                data = PluginData(
+                    internalName = internalName,
+                    url = cs3Url,
+                    isOnline = true,
+                    filePath = cs3File.absolutePath,
+                    version = version.toIntOrNull() ?: 0,
+                ),
+                plugin = loadedInstance as? Plugin,
+            )
             when (loadedInstance) {
                 is Plugin -> {
                     loadedInstance.filename = cs3File.absolutePath
@@ -744,10 +835,13 @@ internal object CloudStreamBridge {
                     try {
                         loadedInstance.load(loadContext)
                     } catch (t: Throwable) {
+                        loadError = t
                         trace += "loadErr=${t.javaClass.simpleName}:${t.message?.take(120)}"
                         Log.w(TAG, "Plugin.load(context) error for $internalName", t)
                     }
-                    registeredProviders += loadedInstance.registeredMainAPIs
+                    registeredProviders += APIHolder.allProviders.withLock {
+                        loadedInstance.registeredMainAPIs.filter { it in APIHolder.allProviders }
+                    }
                 }
                 is BasePlugin -> {
                     loadedInstance.filename = cs3File.absolutePath
@@ -758,6 +852,7 @@ internal object CloudStreamBridge {
                     try {
                         loadedInstance.load()
                     } catch (t: Throwable) {
+                        loadError = t
                         trace += "baseLoadErr=${t.javaClass.simpleName}:${t.message?.take(120)}"
                     }
                 }
@@ -766,15 +861,26 @@ internal object CloudStreamBridge {
                         loadedInstance.javaClass.getMethod("load", Context::class.java)
                             .invoke(loadedInstance, context.applicationContext)
                     } catch (t: Throwable) {
+                        loadError = t
                         trace += "refLoadErr=${t.javaClass.simpleName}:${t.message?.take(120)}"
                     }
                 }
             }
         }
 
-        APIHolder.allProviders
-            .filter { it !in beforeProviders && it !in registeredProviders }
-            .forEach { registeredProviders += it }
+        if (loadError != null) {
+            loadErrors[cacheKey] = loadError!!
+        } else {
+            val actualHasSettings = extractOpenSettingsCallback(loadedInstance) != null
+            saveProbeCache(context, cs3Url, version, actualHasSettings)
+            settingsSupportCallback?.invoke(scraperId, actualHasSettings)
+        }
+
+        APIHolder.allProviders.withLock {
+            APIHolder.allProviders
+                .filter { it !in beforeProviders && it !in registeredProviders }
+                .forEach { registeredProviders += it }
+        }
 
         val registeredExtractors = extractorApis.filter { it !in beforeExtractors }
         trace += "regP=${registeredProviders.size},regE=${registeredExtractors.size}"
@@ -794,6 +900,185 @@ internal object CloudStreamBridge {
         }
         return registeredProviders
     }
+
+    private fun cs3CacheFile(context: Context, cacheKey: String): File {
+        val extDir = File(context.filesDir, "cloudstream_extensions").apply { mkdirs() }
+        return File(extDir, "${cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.cs3")
+    }
+
+    private fun probePrefKey(cs3Url: String, version: String): String =
+        "${cs3Url.trim()}::${version.trim()}"
+
+    private fun saveProbeCache(context: Context, cs3Url: String, version: String, supported: Boolean) {
+        if (cs3Url.isBlank()) return
+        context.getSharedPreferences(PROBE_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(probePrefKey(cs3Url, version), supported)
+            .apply()
+    }
+
+    private fun resolveCachedHasSettings(context: Context?, descriptor: Descriptor): Boolean {
+        if (context == null) return false
+        val cacheKey = cacheKeyFor(descriptor)
+        loadedPlugins[cacheKey]?.let { loadedObj ->
+            val supported = extractOpenSettingsCallback(loadedObj) != null
+            saveProbeCache(context, descriptor.cs3Url, descriptor.version, supported)
+            return supported
+        }
+        val probePrefs = context.getSharedPreferences(PROBE_PREFS_NAME, Context.MODE_PRIVATE)
+        val key = probePrefKey(descriptor.cs3Url, descriptor.version)
+        if (probePrefs.contains(key)) {
+            return probePrefs.getBoolean(key, false)
+        }
+        val cs3File = cs3CacheFile(context, cacheKey)
+        if (cs3File.isFile && cs3File.length() > 0L && isValidCs3Archive(cs3File)) {
+            val supported = scanCs3HasOpenSettings(cs3File)
+            saveProbeCache(context, descriptor.cs3Url, descriptor.version, supported)
+            return supported
+        }
+        return false
+    }
+
+    private fun probeOrInspectCs3(context: Context, descriptor: Descriptor): Boolean {
+        val cacheKey = cacheKeyFor(descriptor)
+        loadedPlugins[cacheKey]?.let { loadedObj ->
+            val supported = extractOpenSettingsCallback(loadedObj) != null
+            saveProbeCache(context, descriptor.cs3Url, descriptor.version, supported)
+            return supported
+        }
+        val probePrefs = context.getSharedPreferences(PROBE_PREFS_NAME, Context.MODE_PRIVATE)
+        val key = probePrefKey(descriptor.cs3Url, descriptor.version)
+        if (probePrefs.contains(key)) {
+            return probePrefs.getBoolean(key, false)
+        }
+        val cs3File = cs3CacheFile(context, cacheKey)
+        if (!cs3File.isFile || cs3File.length() == 0L || !isValidCs3Archive(cs3File)) {
+            downloadFile(descriptor.cs3Url, cs3File)
+            if (!isValidCs3Archive(cs3File)) {
+                runCatching { cs3File.setWritable(true); cs3File.delete() }
+                error("Invalid .cs3 archive from ${descriptor.cs3Url}")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                cs3File.setReadOnly()
+            }
+        }
+        val supported = scanCs3HasOpenSettings(cs3File)
+        saveProbeCache(context, descriptor.cs3Url, descriptor.version, supported)
+        return supported
+    }
+
+    private fun scanCs3HasOpenSettings(cs3File: File): Boolean = runCatching {
+        ZipFile(cs3File).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                val name = entry.name
+                if (!entry.isDirectory && !name.contains("/") && name.startsWith("classes") && name.endsWith(".dex")) {
+                    val dexBytes = zip.getInputStream(entry).use { it.readBytes() }
+                    if (dexHasOpenSettings(dexBytes)) return@runCatching true
+                }
+            }
+            false
+        }
+    }.getOrDefault(false)
+
+    private fun dexHasOpenSettings(dex: ByteArray): Boolean {
+        if (dex.size < 0x70) return false
+        if (dex[0] != 0x64.toByte() || dex[1] != 0x65.toByte() || dex[2] != 0x78.toByte() || dex[3] != 0x0A.toByte()) {
+            return false
+        }
+        val buf = ByteBuffer.wrap(dex).order(ByteOrder.LITTLE_ENDIAN)
+        val stringCnt = buf.getInt(0x38)
+        val stringOff = buf.getInt(0x3C)
+        val typeCnt = buf.getInt(0x40)
+        val typeOff = buf.getInt(0x44)
+        val protoCnt = buf.getInt(0x48)
+        val protoOff = buf.getInt(0x4C)
+        val fieldCnt = buf.getInt(0x50)
+        val fieldOff = buf.getInt(0x54)
+        val methodCnt = buf.getInt(0x58)
+        val methodOff = buf.getInt(0x5C)
+        if (stringCnt <= 0 || stringOff < 0x70 || stringOff + stringCnt * 4L > dex.size) return false
+
+        fun readString(idx: Int): String {
+            if (idx < 0 || idx >= stringCnt) return ""
+            var p = buf.getInt(stringOff + idx * 4)
+            if (p < 0 || p >= dex.size) return ""
+            while (p < dex.size && (dex[p].toInt() and 0x80) != 0) p++
+            p++
+            if (p >= dex.size) return ""
+            var end = p
+            while (end < dex.size && dex[end] != 0.toByte()) end++
+            return String(dex, p, end - p, Charsets.UTF_8)
+        }
+
+        fun findAsciiStringIndex(target: String): Int {
+            var lo = 0
+            var hi = stringCnt - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val cmp = readString(mid).compareTo(target)
+                when {
+                    cmp < 0 -> lo = mid + 1
+                    cmp > 0 -> hi = mid - 1
+                    else -> return mid
+                }
+            }
+            return -1
+        }
+
+        fun typeDescriptor(typeIdx: Int): String {
+            if (typeIdx < 0 || typeIdx >= typeCnt) return ""
+            val off = typeOff + typeIdx * 4
+            if (off < 0 || off + 4 > dex.size) return ""
+            return readString(buf.getInt(off))
+        }
+
+        val setOpenSettingsIdx = findAsciiStringIndex("setOpenSettings")
+        val openSettingsIdx = findAsciiStringIndex("openSettings")
+        if (setOpenSettingsIdx < 0 && openSettingsIdx < 0) return false
+
+        val fn1Type = "Lkotlin/jvm/functions/Function1;"
+        if (setOpenSettingsIdx >= 0 && methodOff >= 0 && methodOff + methodCnt * 8L <= dex.size) {
+            for (i in 0 until methodCnt) {
+                val base = methodOff + i * 8
+                val nameIdx = buf.getInt(base + 4)
+                if (nameIdx == setOpenSettingsIdx) {
+                    val protoIdx = buf.getShort(base + 2).toInt() and 0xFFFF
+                    if (protoIdx in 0 until protoCnt && protoOff >= 0 && protoOff + protoCnt * 12L <= dex.size) {
+                        val pBase = protoOff + protoIdx * 12
+                        val retTypeIdx = buf.getInt(pBase + 4)
+                        val paramsOff = buf.getInt(pBase + 8)
+                        if (typeDescriptor(retTypeIdx) == "V" && paramsOff > 0 && paramsOff + 6 <= dex.size) {
+                            val paramCount = buf.getInt(paramsOff)
+                            val firstParamTypeIdx = buf.getShort(paramsOff + 4).toInt() and 0xFFFF
+                            if (paramCount == 1 && typeDescriptor(firstParamTypeIdx) == fn1Type) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (openSettingsIdx >= 0 && fieldOff >= 0 && fieldOff + fieldCnt * 8L <= dex.size) {
+            for (i in 0 until fieldCnt) {
+                val base = fieldOff + i * 8
+                val nameIdx = buf.getInt(base + 4)
+                if (nameIdx == openSettingsIdx) {
+                    val typeIdx = buf.getShort(base + 2).toInt() and 0xFFFF
+                    if (typeDescriptor(typeIdx) == fn1Type) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    private fun cacheKeyFor(cs3Url: String, internalName: String, version: String): String =
+        "$internalName::$version::${sha256Short(cs3Url)}"
 
     @Suppress("UNCHECKED_CAST")
     private fun extractOpenSettingsCallback(pluginObj: Any?): ((Context) -> Unit)? {
@@ -1348,39 +1633,55 @@ internal object CloudStreamBridge {
     }
 
     private fun downloadFile(urlStr: String, target: File) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        val client = sharedHttpClient ?: PluginStorage.appContext?.let(::ensureSharedHttpClient)
-        if (client != null) {
-            val req = Request.Builder()
-                .url(urlStr)
-                .header("User-Agent", USER_AGENT)
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code} downloading $urlStr")
-                val body = resp.body ?: error("Empty body downloading $urlStr")
-                body.byteStream().use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
+        val lock = downloadLocks.computeIfAbsent(target.absolutePath) { Any() }
+        synchronized(lock) {
+            if (target.isFile && target.length() > 0L && isValidCs3Archive(target)) {
+                return
+            }
+            target.parentFile?.mkdirs()
+            val tmp = File.createTempFile("${target.name}.", ".tmp", target.parentFile)
+            try {
+                val client = sharedHttpClient ?: PluginStorage.appContext?.let(::ensureSharedHttpClient)
+                if (client != null) {
+                    val req = Request.Builder()
+                        .url(urlStr)
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code} downloading $urlStr")
+                        val body = resp.body ?: error("Empty body downloading $urlStr")
+                        body.byteStream().use { input ->
+                            tmp.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                } else {
+                    val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 15_000
+                        readTimeout = 30_000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", USER_AGENT)
+                    }
+                    if (conn.responseCode !in 200..299) {
+                        error("HTTP ${conn.responseCode} downloading $urlStr")
+                    }
+                    conn.inputStream.use { input ->
+                        tmp.outputStream().use { output -> input.copyTo(output) }
+                    }
+                }
+                if (target.exists()) {
+                    runCatching { target.setWritable(true) }
+                    target.delete()
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) {
+                    tmp.delete()
                 }
             }
-        } else {
-            val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", USER_AGENT)
-            }
-            if (conn.responseCode !in 200..299) {
-                error("HTTP ${conn.responseCode} downloading $urlStr")
-            }
-            conn.inputStream.use { input ->
-                tmp.outputStream().use { output -> input.copyTo(output) }
-            }
         }
-        if (target.exists()) {
-            runCatching { target.setWritable(true) }
-            target.delete()
-        }
-        tmp.renameTo(target)
     }
 
     private fun sha256Short(input: String): String {

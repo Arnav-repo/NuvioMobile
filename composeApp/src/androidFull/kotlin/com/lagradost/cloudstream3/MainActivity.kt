@@ -2,5 +2,11 @@
 
 package com.lagradost.cloudstream3
 
-/** Stub so plugins' `activity is MainActivity` checks resolve instead of crashing. */
-open class MainActivity
+import com.lagradost.cloudstream3.utils.Event
+
+/** Stub so plugins' `activity is MainActivity` and `MainActivity.afterPluginsLoadedEvent` checks resolve cleanly. */
+open class MainActivity {
+    companion object {
+        val afterPluginsLoadedEvent = Event<Boolean>()
+    }
+}

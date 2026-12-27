@@ -84,10 +84,17 @@ actual object PluginRepository {
     private val activeRefreshJobs = mutableMapOf<String, Job>()
     private val refreshLock = SynchronizedObject()
     private var refreshSession = 0
+    private var settingsProbeJob: Job? = null
     private val persistenceGeneration = atomic(0L)
     private val persistenceRevision = atomic(0L)
     private val persistenceLock = SynchronizedObject()
     private val persistedRevisionByProfile = mutableMapOf<Int, Long>()
+
+    init {
+        CloudStreamBridge.setSettingsSupportListener { scraperId, supported ->
+            applySettingsSupportUpdates(mapOf(scraperId to supported))
+        }
+    }
 
     actual fun initialize() {
         val effectiveProfileId = resolveEffectiveProfileId(ProfileRepository.activeProfileId)
@@ -215,6 +222,7 @@ actual object PluginRepository {
                 )
             }
             persist()
+            scheduleCloudStreamSettingsProbe(_uiState.value.scrapers)
             pushToServer()
             AddPluginRepositoryResult.Success(repo)
         } catch (error: Throwable) {
@@ -265,6 +273,7 @@ actual object PluginRepository {
                     val previous = _uiState.value.scrapers.associateBy { it.id }
                     fetchRepositoryData(manifestUrl, previous)
                 }
+                var shouldProbeAfterRefresh = false
                 synchronized(refreshLock) {
                     // After a profile switch the state belongs to the next profile, whose plugins this
                     // would overwrite. That includes a cancelled refresh, which runCatching lets continue.
@@ -273,6 +282,7 @@ actual object PluginRepository {
                         if (state.repositories.none { it.manifestUrl == manifestUrl }) return@update state
                         result.fold(
                             onSuccess = { (repo, scrapers) ->
+                                shouldProbeAfterRefresh = true
                                 val updatedRepos = state.repositories.map { existing ->
                                     if (existing.manifestUrl == manifestUrl) repo else existing
                                 }
@@ -301,6 +311,9 @@ actual object PluginRepository {
                     if (pushAfterRefresh) {
                         pushToServer()
                     }
+                }
+                if (shouldProbeAfterRefresh) {
+                    scheduleCloudStreamSettingsProbe(_uiState.value.scrapers)
                 }
             } finally {
                 if (activeRefreshJobs[manifestUrl] === refreshJob) {
@@ -650,6 +663,8 @@ actual object PluginRepository {
 
     private fun cancelActiveRefreshes() {
         synchronized(refreshLock) { refreshSession++ }
+        settingsProbeJob?.cancel()
+        settingsProbeJob = null
         activeRefreshJobs.values.forEach(Job::cancel)
         activeRefreshJobs.clear()
     }
@@ -665,9 +680,66 @@ actual object PluginRepository {
         preloadedState = null
         currentProfileId = profileId
         val loadedState = preloaded ?: loadStateAsUiState(profileId)
-        _uiState.value = loadedState.state
+        val cachedUpdates = CloudStreamBridge.resolveCachedSettingsFlags(loadedState.state.scrapers)
+        val reconciledScrapers = if (cachedUpdates.isEmpty()) {
+            loadedState.state.scrapers
+        } else {
+            loadedState.state.scrapers.map { scraper ->
+                val resolved = cachedUpdates[scraper.id]
+                if (resolved != null && scraper.hasSettings != resolved) {
+                    scraper.copy(hasSettings = resolved)
+                } else {
+                    scraper
+                }
+            }
+        }
+        _uiState.value = loadedState.state.copy(scrapers = reconciledScrapers)
         initialized = true
-        if (loadedState.requiresMigration) persist()
+        if (loadedState.requiresMigration || cachedUpdates.isNotEmpty()) persist()
+        scheduleCloudStreamSettingsProbe(reconciledScrapers)
+    }
+
+    private fun scheduleCloudStreamSettingsProbe(scrapers: List<PluginScraper>) {
+        if (!CloudStreamBridge.isSupported()) return
+        if (scrapers.none { CloudStreamBridge.isCloudStreamScraper(it) }) return
+        val session = synchronized(refreshLock) { refreshSession }
+        val expectedProfileId = currentProfileId
+        settingsProbeJob?.cancel()
+        settingsProbeJob = scope.launch {
+            CloudStreamBridge.probeMissingSettingsSupport(scrapers) { batchUpdates ->
+                val isCurrentSession = synchronized(refreshLock) {
+                    session == refreshSession && currentProfileId == expectedProfileId
+                }
+                if (!isCurrentSession || batchUpdates.isEmpty()) return@probeMissingSettingsSupport
+                applySettingsSupportUpdates(batchUpdates)
+            }
+        }
+    }
+
+    private fun applySettingsSupportUpdates(updates: Map<String, Boolean>) {
+        if (updates.isEmpty()) return
+        var anyChanged = false
+        _uiState.update { state ->
+            var modified = false
+            val nextScrapers = state.scrapers.map { scraper ->
+                val next = updates[scraper.id]
+                if (next != null && scraper.hasSettings != next) {
+                    modified = true
+                    scraper.copy(hasSettings = next)
+                } else {
+                    scraper
+                }
+            }
+            if (modified) {
+                anyChanged = true
+                state.copy(scrapers = nextScrapers)
+            } else {
+                state
+            }
+        }
+        if (anyChanged) {
+            persist()
+        }
     }
 
     private fun loadStateAsUiState(profileId: Int): LoadedPluginState {

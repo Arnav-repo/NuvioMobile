@@ -541,7 +541,8 @@ kotlin {
                     implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.17.0")
                     implementation("com.github.Blatzar:NiceHttp:0.4.16")
                     implementation("org.conscrypt:conscrypt-android:2.5.3")
-                    implementation("com.github.recloudstream.cloudstream:library:v4.7.0")
+                    implementation("com.google.android.material:material:1.12.0")
+                    implementation("com.github.recloudstream.cloudstream:library:v4.9.1")
                 }
             }
         }

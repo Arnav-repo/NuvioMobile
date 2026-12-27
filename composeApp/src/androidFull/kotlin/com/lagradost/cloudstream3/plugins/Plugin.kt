@@ -47,19 +47,19 @@ open class Plugin {
 
     fun registerMainAPI(element: MainAPI) {
         Log.d("CS3Plugin", "registerMainAPI called: ${element.name} (${element.javaClass.name})")
-        _registeredMainAPIs.add(element)
+        if (element !in _registeredMainAPIs) {
+            _registeredMainAPIs.add(element)
+        }
         element.sourcePlugin = this.filename
         try {
-            val providers = com.lagradost.cloudstream3.APIHolder.allProviders as? MutableList<MainAPI>
-            if (providers != null) {
-                synchronized(providers) {
-                    if (element !in providers) {
-                        providers.add(element)
-                    }
+            val providers = com.lagradost.cloudstream3.APIHolder.allProviders
+            providers.withLock {
+                if (element !in providers) {
+                    providers.add(element)
                 }
             }
             com.lagradost.cloudstream3.APIHolder.addPluginMapping(element)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     fun registerExtractorAPI(element: ExtractorApi) {
