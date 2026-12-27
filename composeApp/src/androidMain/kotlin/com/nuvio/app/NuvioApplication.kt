@@ -2,6 +2,7 @@ package com.nuvio.app
 
 import android.app.Application
 import android.os.Build
+import android.util.Log
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.gif.AnimatedImageDecoder
@@ -17,6 +18,10 @@ import com.nuvio.app.features.servers.plex.PlexArtworkInterceptor
 import com.nuvio.app.features.servers.silo.SiloArtworkInterceptor
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Custom Application class that implements [SingletonImageLoader.Factory] to guarantee
@@ -25,6 +30,33 @@ import io.ktor.client.engine.okhttp.OkHttp
  * before MainActivity.onCreate, and interceptors registered later are ignored.
  */
 class NuvioApplication : Application(), SingletonImageLoader.Factory {
+
+    override fun onCreate() {
+        super.onCreate()
+        installCrashRecorder()
+    }
+
+    private fun installCrashRecorder() {
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+                val report = buildString {
+                    appendLine("Time: $timestamp")
+                    appendLine("Thread: ${thread.name}")
+                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+                    appendLine()
+                    append(Log.getStackTraceString(throwable))
+                }
+                File(filesDir, LAST_CRASH_FILE).writeText(report)
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    companion object {
+        internal const val LAST_CRASH_FILE = "last_crash.txt"
+    }
 
     override fun newImageLoader(context: android.content.Context): ImageLoader {
         return ImageLoader.Builder(context)

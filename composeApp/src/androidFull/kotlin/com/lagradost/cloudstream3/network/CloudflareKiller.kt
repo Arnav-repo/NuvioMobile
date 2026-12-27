@@ -84,7 +84,7 @@ class CloudflareKiller : Interceptor {
     private fun getWebViewCookie(url: String): String? {
         return try {
             CookieManager.getInstance()?.getCookie(url)
-        } catch (_: Exception) { null }
+        } catch (_: Throwable) { null }
     }
 
     private fun trySolveWithSavedCookies(request: Request): Boolean {
@@ -129,8 +129,8 @@ class CloudflareKiller : Interceptor {
                 ).resolveUsingWebView(url) {
                     trySolveWithSavedCookies(request)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "WebView bypass failed: ${e.message}")
+            } catch (t: Throwable) {
+                Log.e(TAG, "WebView bypass failed: ${t.message}", t)
                 return null
             }
         }

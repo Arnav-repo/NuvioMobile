@@ -180,6 +180,40 @@ open class MainActivity : AppCompatActivity() {
                 App()
             }
         }
+        showLastCrashDialogIfPresent()
+    }
+
+    private fun showLastCrashDialogIfPresent() {
+        runCatching {
+            val crashFile = java.io.File(filesDir, NuvioApplication.LAST_CRASH_FILE)
+            if (!crashFile.isFile) return
+            val report = crashFile.readText().trim()
+            crashFile.delete()
+            if (report.isBlank()) return
+
+            val scrollView = android.widget.ScrollView(this).apply {
+                val pad = (16 * resources.displayMetrics.density).toInt()
+                setPadding(pad, pad / 2, pad, 0)
+            }
+            val textView = android.widget.TextView(this).apply {
+                text = report
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            }
+            scrollView.addView(textView)
+
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Nuvio Crash Log")
+                .setView(scrollView)
+                .setPositiveButton("Copy") { _, _ ->
+                    val clipboard = getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Nuvio Crash Log", report))
+                    android.widget.Toast.makeText(this, "Crash log copied", android.widget.Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
