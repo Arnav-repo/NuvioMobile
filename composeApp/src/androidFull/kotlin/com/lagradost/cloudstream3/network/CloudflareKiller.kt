@@ -46,12 +46,6 @@ class CloudflareKiller : Interceptor {
         }
     }
 
-    init {
-        try {
-            CookieManager.getInstance().removeAllCookies(null)
-        } catch (_: Exception) { }
-    }
-
     val savedCookies: MutableMap<String, Map<String, String>> = mutableMapOf()
 
     fun getCookieHeaders(url: String): Headers {

@@ -5,6 +5,9 @@ internal object CloudStreamBridge {
 
     fun isCloudStreamScraper(scraper: PluginScraper): Boolean = false
 
+    suspend fun httpGetTextWithDoh(url: String): String =
+        error("CloudStream extensions are not supported on iOS")
+
     suspend fun openPluginSettings(scraper: PluginScraper): CloudStreamSettingsOutcome =
         CloudStreamSettingsOutcome.Error("CloudStream extensions are not supported on iOS")
 
@@ -21,5 +24,6 @@ internal object CloudStreamBridge {
         mediaType: String,
         season: Int?,
         episode: Int?,
+        throwOnEmpty: Boolean = false,
     ): List<PluginRuntimeResult> = emptyList()
 }

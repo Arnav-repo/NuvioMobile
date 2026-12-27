@@ -357,11 +357,12 @@ actual object PluginRepository {
             ?: return Result.failure(IllegalArgumentException(getString(Res.string.plugins_error_provider_not_found)))
 
         val mediaType = if (scraper.supportsType("movie")) "movie" else "tv"
+        val tmdbId = if (mediaType == "movie") "603" else "1399"
         val season = if (mediaType == "tv") 1 else null
         val episode = if (mediaType == "tv") 1 else null
         return executeScraperInternal(
             scraper = scraper,
-            tmdbId = "603",
+            tmdbId = tmdbId,
             mediaType = mediaType,
             season = season,
             episode = episode,
@@ -405,6 +406,7 @@ actual object PluginRepository {
                     mediaType = mediaType,
                     season = season,
                     episode = episode,
+                    throwOnEmpty = !respectSearchPause,
                 )
             }
         }
@@ -442,7 +444,18 @@ actual object PluginRepository {
         val storageProfileId = currentProfileId
         return withContext(Dispatchers.Default) {
             val isDirectCs3 = manifestUrl.substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true)
-            val payload = if (isDirectCs3) "" else httpGetText(manifestUrl)
+            val payload = if (isDirectCs3) {
+                ""
+            } else {
+                runCatching { httpGetText(manifestUrl) }.getOrElse { primaryError ->
+                    if (CloudStreamBridge.isSupported()) {
+                        runCatching { CloudStreamBridge.httpGetTextWithDoh(manifestUrl) }
+                            .getOrElse { throw primaryError }
+                    } else {
+                        throw primaryError
+                    }
+                }
+            }
             if (CloudStreamBridge.isSupported()) {
                 val cs3Repo = CloudStreamBridge.tryFetchCloudStreamRepo(
                     manifestUrl = manifestUrl,
