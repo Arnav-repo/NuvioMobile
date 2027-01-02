@@ -174,7 +174,7 @@ fun PluginsSettingsPageContent(
     // CloudStream tab state
     var csRepoUrl by rememberSaveable { mutableStateOf("") }
     var csMessage by rememberSaveable { mutableStateOf<String?>(null) }
-    var csEnableOnInstall by rememberSaveable { mutableStateOf(true) }
+    var csEnableOnInstall by rememberSaveable { mutableStateOf(false) }
     var isAddingCs by remember { mutableStateOf(false) }
     var csSearchQuery by rememberSaveable { mutableStateOf("") }
     var csFilterName by rememberSaveable { mutableStateOf(ScraperFilterMode.All.name) }
