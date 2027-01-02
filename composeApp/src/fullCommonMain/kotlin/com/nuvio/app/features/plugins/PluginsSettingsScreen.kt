@@ -73,6 +73,8 @@ import nuvio.composeapp.generated.resources.cloudstream_empty_repos_subtitle
 import nuvio.composeapp.generated.resources.cloudstream_empty_repos_title
 import nuvio.composeapp.generated.resources.cloudstream_enable_globally_desc
 import nuvio.composeapp.generated.resources.cloudstream_enable_globally_title
+import nuvio.composeapp.generated.resources.cloudstream_group_by_repo_desc
+import nuvio.composeapp.generated.resources.cloudstream_group_by_repo_title
 import nuvio.composeapp.generated.resources.cloudstream_input_placeholder
 import nuvio.composeapp.generated.resources.cloudstream_message_installed_disabled
 import nuvio.composeapp.generated.resources.cloudstream_repo_fallback_label
@@ -571,10 +573,10 @@ fun PluginsSettingsPageContent(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(12.dp))
                     SettingsToggleRow(
-                        title = stringResource(Res.string.plugins_group_by_repo_title),
-                        description = stringResource(Res.string.plugins_group_by_repo_desc),
-                        checked = uiState.groupStreamsByRepository,
-                        onCheckedChange = { PluginRepository.setGroupStreamsByRepository(it) },
+                        title = stringResource(Res.string.cloudstream_group_by_repo_title),
+                        description = stringResource(Res.string.cloudstream_group_by_repo_desc),
+                        checked = uiState.groupCloudStreamByRepository,
+                        onCheckedChange = { PluginRepository.setGroupCloudStreamByRepository(it) },
                     )
                 }
 

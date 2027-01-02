@@ -100,7 +100,7 @@ object StreamsRepository {
             episode = episode,
             manualSelection = manualSelection,
         )
-        val requestKey = "$requestToken::pluginsGrouped=${pluginUiState.groupStreamsByRepository}"
+        val requestKey = "$requestToken::pluginsGrouped=${pluginUiState.groupStreamsByRepository}::csGrouped=${pluginUiState.groupCloudStreamByRepository}"
         val currentState = _uiState.value
         if (
             !forceRefresh &&
@@ -193,6 +193,7 @@ object StreamsRepository {
         val pluginProviderGroups = pluginScrapers.toPluginProviderGroups(
             repositories = pluginUiState.repositories,
             groupByRepository = pluginUiState.groupStreamsByRepository,
+            groupCloudStreamByRepository = pluginUiState.groupCloudStreamByRepository,
         )
         // Built-in sources are searched on play, so a title can play even with no addon installed.
         val usenetSource = if (isNativeServerRequest) null else UsenetStreamSource.create(type, videoId, season, episode, parentMetaId)

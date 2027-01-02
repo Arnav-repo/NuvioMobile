@@ -5,6 +5,7 @@ import com.nuvio.app.features.addons.ManagedAddon
 import com.nuvio.app.features.plugins.PluginRepositoryItem
 import com.nuvio.app.features.plugins.PluginRuntimeResult
 import com.nuvio.app.features.plugins.PluginScraper
+import com.nuvio.app.features.plugins.isCloudStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import nuvio.composeapp.generated.resources.Res
@@ -40,8 +41,9 @@ internal sealed interface StreamLoadCompletion {
 internal fun List<PluginScraper>.toPluginProviderGroups(
     repositories: List<PluginRepositoryItem>,
     groupByRepository: Boolean,
+    groupCloudStreamByRepository: Boolean = groupByRepository,
 ): List<PluginProviderGroup> {
-    if (!groupByRepository) {
+    if (!groupByRepository && !groupCloudStreamByRepository) {
         return map { scraper ->
             PluginProviderGroup(
                 addonId = "plugin:${scraper.id}",
@@ -52,7 +54,19 @@ internal fun List<PluginScraper>.toPluginProviderGroups(
     }
 
     val repoNameByUrl = repositories.associate { it.manifestUrl to it.name }
-    return groupBy { it.repositoryUrl }
+    val (groupedScrapers, ungroupedScrapers) = partition { scraper ->
+        if (scraper.isCloudStream()) groupCloudStreamByRepository else groupByRepository
+    }
+
+    val ungrouped = ungroupedScrapers.map { scraper ->
+        PluginProviderGroup(
+            addonId = "plugin:${scraper.id}",
+            addonName = scraper.name,
+            scrapers = listOf(scraper),
+        )
+    }
+    val grouped = groupedScrapers
+        .groupBy { it.repositoryUrl }
         .map { (repositoryUrl, scrapers) ->
             PluginProviderGroup(
                 addonId = "plugin-repo:${repositoryUrl.lowercase()}",
@@ -61,6 +75,8 @@ internal fun List<PluginScraper>.toPluginProviderGroups(
             )
         }
         .sortedBy { it.addonName.lowercase() }
+
+    return grouped + ungrouped
 }
 
 internal fun List<AddonStreamGroup>.toEmptyStateReason(anyLoading: Boolean): StreamsEmptyStateReason? {

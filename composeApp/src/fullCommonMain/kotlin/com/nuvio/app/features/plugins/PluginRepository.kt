@@ -187,6 +187,7 @@ actual object PluginRepository {
                 pluginsEnabled = existingState.pluginsEnabled,
                 cloudStreamEnabled = existingState.cloudStreamEnabled,
                 groupStreamsByRepository = existingState.groupStreamsByRepository,
+                groupCloudStreamByRepository = existingState.groupCloudStreamByRepository,
                 repositories = nextRepos,
                 scrapers = nextScrapers,
             )
@@ -477,6 +478,12 @@ actual object PluginRepository {
     actual fun setGroupStreamsByRepository(enabled: Boolean) {
         initialize()
         _uiState.update { it.copy(groupStreamsByRepository = enabled) }
+        persist()
+    }
+
+    actual fun setGroupCloudStreamByRepository(enabled: Boolean) {
+        initialize()
+        _uiState.update { it.copy(groupCloudStreamByRepository = enabled) }
         persist()
     }
 
@@ -910,6 +917,7 @@ actual object PluginRepository {
                 pluginsEnabled = stored?.pluginsEnabled ?: true,
                 cloudStreamEnabled = stored?.cloudStreamEnabled ?: true,
                 groupStreamsByRepository = stored?.groupStreamsByRepository ?: false,
+                groupCloudStreamByRepository = stored?.groupCloudStreamByRepository ?: false,
                 repositories = stored?.repositories
                     ?.map {
                         val inferredCs = it.isCloudStream ||

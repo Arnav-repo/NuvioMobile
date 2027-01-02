@@ -97,6 +97,7 @@ class PluginPersistenceTest {
         val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<StoredPluginsState>(legacyJson)
 
         assertTrue(decoded.cloudStreamEnabled)
+        assertFalse(decoded.groupCloudStreamByRepository)
         assertTrue(decoded.repositories.single().enabled)
         assertFalse(decoded.repositories.single().isCloudStream)
     }

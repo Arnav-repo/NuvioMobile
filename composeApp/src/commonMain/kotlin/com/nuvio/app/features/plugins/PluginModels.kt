@@ -104,6 +104,7 @@ data class PluginsUiState(
     val pluginsEnabled: Boolean = true,
     val cloudStreamEnabled: Boolean = true,
     val groupStreamsByRepository: Boolean = false,
+    val groupCloudStreamByRepository: Boolean = false,
     val repositories: List<PluginRepositoryItem> = emptyList(),
     val scrapers: List<PluginScraper> = emptyList(),
 )
@@ -118,6 +119,7 @@ internal data class StoredPluginsState(
     val pluginsEnabled: Boolean = true,
     val cloudStreamEnabled: Boolean = true,
     val groupStreamsByRepository: Boolean = false,
+    val groupCloudStreamByRepository: Boolean = false,
     val repositories: List<StoredPluginRepository> = emptyList(),
     val scrapers: List<StoredPluginScraper> = emptyList(),
 )
@@ -162,6 +164,7 @@ internal fun PluginsUiState.toStoredPluginsState(): StoredPluginsState =
         pluginsEnabled = pluginsEnabled,
         cloudStreamEnabled = cloudStreamEnabled,
         groupStreamsByRepository = groupStreamsByRepository,
+        groupCloudStreamByRepository = groupCloudStreamByRepository,
         repositories = repositories.map { repository ->
             StoredPluginRepository(
                 manifestUrl = repository.manifestUrl,

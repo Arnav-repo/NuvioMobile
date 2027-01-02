@@ -39,6 +39,8 @@ expect object PluginRepository {
 
     fun setGroupStreamsByRepository(enabled: Boolean)
 
+    fun setGroupCloudStreamByRepository(enabled: Boolean)
+
     fun setLocalPluginSearchPaused(paused: Boolean)
 
     fun getEnabledScrapersForType(type: String): List<PluginScraper>
