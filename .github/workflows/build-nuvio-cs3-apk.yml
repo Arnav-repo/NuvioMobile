@@ -53,13 +53,36 @@ jobs:
           chmod 600 "$HOME/.android/debug.keystore"
           test -s "$HOME/.android/debug.keystore"
 
-      - name: Build Full Debug APK
-        run: ./gradlew :androidApp:assembleFullDebug --stacktrace
+      - name: Compute build version
+        id: version
+        run: |
+          BASE_CODE=172
+          VERSION_NAME="1.1.${{ github.run_number }}"
+          VERSION_CODE=$((BASE_CODE + ${{ github.run_number }}))
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Publish Direct APK to GitHub Releases
+      - name: Build Full Debug APK
+        run: |
+          ./gradlew :androidApp:assembleFullDebug \
+            -Pnuvio.app.versionName="${{ steps.version.outputs.name }}" \
+            -Pnuvio.app.versionCode="${{ steps.version.outputs.code }}" \
+            --stacktrace
+
+      - name: Publish Versioned Release (for in-app updater)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Nuvio Mobile CS3 v${{ steps.version.outputs.name }}
+          generate_release_notes: true
+          make_latest: "true"
+          files: androidApp/build/outputs/apk/full/debug/*.apk
+
+      - name: Update Rolling Latest APK Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-cs3-apk
           name: Nuvio Mobile CS3 (Latest APK)
-          make_latest: "true"
+          make_latest: "false"
           files: androidApp/build/outputs/apk/full/debug/*.apk
