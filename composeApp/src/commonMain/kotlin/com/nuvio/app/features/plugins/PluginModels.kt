@@ -49,6 +49,8 @@ data class PluginRepositoryItem(
     val lastUpdated: Long = 0L,
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
+    val enabled: Boolean = true,
+    val isCloudStream: Boolean = false,
 )
 
 data class PluginScraper(
@@ -69,7 +71,7 @@ data class PluginScraper(
 ) {
     fun supportsType(type: String): Boolean {
         val normalizedType = normalizePluginType(type)
-        return supportedTypes.map { normalizePluginType(it) }.contains(normalizedType)
+        return supportedTypes.any { normalizePluginType(it) == normalizedType }
     }
 }
 
@@ -100,6 +102,7 @@ data class PluginSubtitleResult(
 
 data class PluginsUiState(
     val pluginsEnabled: Boolean = true,
+    val cloudStreamEnabled: Boolean = true,
     val groupStreamsByRepository: Boolean = false,
     val repositories: List<PluginRepositoryItem> = emptyList(),
     val scrapers: List<PluginScraper> = emptyList(),
@@ -113,6 +116,7 @@ sealed interface AddPluginRepositoryResult {
 @Serializable
 internal data class StoredPluginsState(
     val pluginsEnabled: Boolean = true,
+    val cloudStreamEnabled: Boolean = true,
     val groupStreamsByRepository: Boolean = false,
     val repositories: List<StoredPluginRepository> = emptyList(),
     val scrapers: List<StoredPluginScraper> = emptyList(),
@@ -126,6 +130,8 @@ internal data class StoredPluginRepository(
     val version: String? = null,
     val scraperCount: Int = 0,
     val lastUpdated: Long = 0L,
+    val enabled: Boolean = true,
+    val isCloudStream: Boolean = false,
 )
 
 @Serializable
@@ -154,6 +160,7 @@ internal data class RestoredPluginScraper(
 internal fun PluginsUiState.toStoredPluginsState(): StoredPluginsState =
     StoredPluginsState(
         pluginsEnabled = pluginsEnabled,
+        cloudStreamEnabled = cloudStreamEnabled,
         groupStreamsByRepository = groupStreamsByRepository,
         repositories = repositories.map { repository ->
             StoredPluginRepository(
@@ -163,6 +170,8 @@ internal fun PluginsUiState.toStoredPluginsState(): StoredPluginsState =
                 version = repository.version,
                 scraperCount = repository.scraperCount,
                 lastUpdated = repository.lastUpdated,
+                enabled = repository.enabled,
+                isCloudStream = repository.isCloudStream,
             )
         },
         scrapers = scrapers.map(PluginScraper::toStoredPluginScraper),
@@ -210,6 +219,40 @@ internal fun StoredPluginScraper.restorePluginScraper(
         ),
         requiresMigration = code != null,
     )
+}
+
+internal fun PluginScraper.isCloudStream(): Boolean =
+    code.startsWith("CS3::") ||
+        formats?.any { it.equals("cs3", ignoreCase = true) } == true ||
+        filename.substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true)
+
+internal fun PluginRepositoryItem.isCloudStreamRepo(
+    cloudStreamRepoUrls: Set<String> = emptySet(),
+): Boolean = isCloudStream ||
+    version.equals("CS3", ignoreCase = true) ||
+    manifestUrl.substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true) ||
+    manifestUrl in cloudStreamRepoUrls
+
+internal fun PluginsUiState.isRepositoryEnabled(repositoryUrl: String): Boolean =
+    repositories.firstOrNull { it.manifestUrl == repositoryUrl }?.enabled ?: true
+
+internal fun PluginsUiState.isScraperEffectivelyEnabled(scraper: PluginScraper): Boolean {
+    if (!scraper.enabled || !scraper.manifestEnabled) return false
+    val globalEnabled = if (scraper.isCloudStream()) cloudStreamEnabled else pluginsEnabled
+    if (!globalEnabled) return false
+    return isRepositoryEnabled(scraper.repositoryUrl)
+}
+
+internal fun PluginsUiState.effectiveEnabledScrapers(type: String? = null): List<PluginScraper> {
+    if (scrapers.isEmpty()) return emptyList()
+    val repoEnabledByUrl = repositories.associate { it.manifestUrl to it.enabled }
+    return scrapers.filter { scraper ->
+        if (!scraper.enabled || !scraper.manifestEnabled) return@filter false
+        val globalEnabled = if (scraper.isCloudStream()) cloudStreamEnabled else pluginsEnabled
+        if (!globalEnabled) return@filter false
+        if (repoEnabledByUrl[scraper.repositoryUrl] == false) return@filter false
+        type == null || scraper.supportsType(type)
+    }
 }
 
 internal fun normalizePluginType(value: String): String =

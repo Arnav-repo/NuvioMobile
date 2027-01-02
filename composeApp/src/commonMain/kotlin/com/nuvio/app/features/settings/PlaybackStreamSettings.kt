@@ -41,6 +41,7 @@ import com.nuvio.app.features.player.SOURCE_STARTUP_TIMEOUT_SECONDS_STEP
 import com.nuvio.app.features.player.STREAM_AUTO_PLAY_TIMEOUT_VALUES
 import com.nuvio.app.features.plugins.PluginsUiState
 import com.nuvio.app.features.plugins.PluginRepository
+import com.nuvio.app.features.plugins.effectiveEnabledScrapers
 import com.nuvio.app.features.streams.StreamAutoPlayMode
 import com.nuvio.app.features.streams.StreamAutoPlaySource
 import nuvio.composeapp.generated.resources.*
@@ -326,8 +327,7 @@ internal fun PlaybackStreamSettings(
     }
 
     if (pluginsEnabled && showAutoPlayPluginSelectionDialog) {
-        val pluginNames = pluginUiState.scrapers
-            .filter { it.enabled }
+        val pluginNames = pluginUiState.effectiveEnabledScrapers()
             .map { it.name }
             .distinct()
             .sorted()

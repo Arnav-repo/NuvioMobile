@@ -125,8 +125,9 @@ internal object CloudStreamBridge {
             val actual = resolveCachedHasSettings(
                 context = context,
                 descriptor = descriptor,
+                allowDiskScan = false,
             )
-            if (scraper.hasSettings != actual) {
+            if (actual != null && scraper.hasSettings != actual) {
                 updates[scraper.id] = actual
             }
         }
@@ -267,7 +268,8 @@ internal object CloudStreamBridge {
             val hasSettings = resolveCachedHasSettings(
                 context = context,
                 descriptor = Descriptor(manifestUrl, fileName, "1"),
-            )
+                allowDiskScan = true,
+            ) ?: false
             val scraper = PluginScraper(
                 id = scraperId,
                 repositoryUrl = manifestUrl,
@@ -293,6 +295,7 @@ internal object CloudStreamBridge {
                 lastUpdated = currentEpochMillis(),
                 isRefreshing = false,
                 errorMessage = null,
+                isCloudStream = true,
             )
             return@withContext repoItem to listOf(scraper)
         }
@@ -303,6 +306,8 @@ internal object CloudStreamBridge {
         val repoName: String
         val repoDescription: String?
         val entries = mutableListOf<Cs3PluginEntry>()
+        var hadPluginLists = false
+        var lastPluginListError: String? = null
 
         when {
             trimmed.startsWith("[") -> {
@@ -316,6 +321,7 @@ internal object CloudStreamBridge {
                 val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return@withContext null
                 val pluginLists = obj.optJSONArray("pluginLists") ?: return@withContext null
                 if (pluginLists.length() == 0) return@withContext null
+                hadPluginLists = true
                 repoName = obj.optString("name").ifBlank { "CloudStream Repo" }
                 repoDescription = obj.optString("description").takeIf { it.isNotBlank() }
                     ?: "CloudStream (.cs3) Repository"
@@ -330,6 +336,7 @@ internal object CloudStreamBridge {
                             entries += parsePluginArray(JSONArray(listPayload))
                         }
                     }.onFailure { e ->
+                        lastPluginListError = e.message
                         Log.w(TAG, "Failed fetching CloudStream pluginList $listUrl: ${e.message}")
                     }
                 }
@@ -337,7 +344,13 @@ internal object CloudStreamBridge {
             else -> return@withContext null
         }
 
-        if (entries.isEmpty()) return@withContext null
+        if (entries.isEmpty()) {
+            if (hadPluginLists) {
+                val reason = lastPluginListError?.let { ": $it" }.orEmpty()
+                error("Could not load extensions from CloudStream repository$reason")
+            }
+            return@withContext null
+        }
 
         val now = currentEpochMillis()
         val scrapers = entries.distinctBy { it.internalName.ifBlank { it.name } }.map { entry ->
@@ -353,7 +366,8 @@ internal object CloudStreamBridge {
             val hasSettings = resolveCachedHasSettings(
                 context = context,
                 descriptor = Descriptor(entry.url, entryName, entryVersion),
-            )
+                allowDiskScan = false,
+            ) ?: false
 
             PluginScraper(
                 id = scraperId,
@@ -382,6 +396,7 @@ internal object CloudStreamBridge {
             lastUpdated = now,
             isRefreshing = false,
             errorMessage = null,
+            isCloudStream = true,
         )
         repoItem to scrapers
     }
@@ -917,8 +932,12 @@ internal object CloudStreamBridge {
             .apply()
     }
 
-    private fun resolveCachedHasSettings(context: Context?, descriptor: Descriptor): Boolean {
-        if (context == null) return false
+    private fun resolveCachedHasSettings(
+        context: Context?,
+        descriptor: Descriptor,
+        allowDiskScan: Boolean = true,
+    ): Boolean? {
+        if (context == null) return null
         val cacheKey = cacheKeyFor(descriptor)
         loadedPlugins[cacheKey]?.let { loadedObj ->
             val supported = extractOpenSettingsCallback(loadedObj) != null
@@ -929,6 +948,9 @@ internal object CloudStreamBridge {
         val key = probePrefKey(descriptor.cs3Url, descriptor.version)
         if (probePrefs.contains(key)) {
             return probePrefs.getBoolean(key, false)
+        }
+        if (!allowDiskScan) {
+            return null
         }
         val cs3File = cs3CacheFile(context, cacheKey)
         if (cs3File.isFile && cs3File.length() > 0L && isValidCs3Archive(cs3File)) {

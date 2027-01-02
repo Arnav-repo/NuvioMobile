@@ -151,6 +151,7 @@ actual object PluginRepository {
                 }
                 .decodeList<PluginRow>()
 
+            val rowsByUrl = rows.associateBy { ensureManifestSuffix(it.url) }
             val urls = dedupeManifestUrls(rows.map { it.url })
             val existingState = _uiState.value
             val existingReposByUrl = existingState.repositories.associateBy { it.manifestUrl }
@@ -158,10 +159,13 @@ actual object PluginRepository {
             val nextRepos = urls.map { url ->
                 val existing = existingReposByUrl[url]
                 if (existing == null) {
+                    val isDirectCs3 = url.isDirectCs3Url()
                     PluginRepositoryItem(
                         manifestUrl = url,
                         name = url.substringBefore("?").substringAfterLast('/'),
                         isRefreshing = true,
+                        enabled = rowsByUrl[url]?.enabled ?: true,
+                        isCloudStream = isDirectCs3,
                     )
                 } else {
                     val shouldRefresh = shouldRefreshRepository(
@@ -180,8 +184,9 @@ actual object PluginRepository {
             }
 
             _uiState.value = PluginsUiState(
-                pluginsEnabled = _uiState.value.pluginsEnabled,
-                groupStreamsByRepository = _uiState.value.groupStreamsByRepository,
+                pluginsEnabled = existingState.pluginsEnabled,
+                cloudStreamEnabled = existingState.cloudStreamEnabled,
+                groupStreamsByRepository = existingState.groupStreamsByRepository,
                 repositories = nextRepos,
                 scrapers = nextScrapers,
             )
@@ -197,7 +202,11 @@ actual object PluginRepository {
         }
     }
 
-    actual suspend fun addRepository(rawUrl: String): AddPluginRepositoryResult {
+    actual suspend fun addRepository(
+        rawUrl: String,
+        enableOnInstall: Boolean,
+        cloudStreamOnly: Boolean?,
+    ): AddPluginRepositoryResult {
         initialize()
         val manifestUrl = try {
             normalizeManifestUrl(rawUrl)
@@ -205,16 +214,23 @@ actual object PluginRepository {
             return AddPluginRepositoryResult.Error(error.message ?: getString(Res.string.plugins_error_enter_valid_url))
         }
 
-        if (_uiState.value.repositories.any { it.manifestUrl == manifestUrl }) {
+        if (_uiState.value.repositories.any { it.manifestUrl.equals(manifestUrl, ignoreCase = true) }) {
             return AddPluginRepositoryResult.Error(getString(Res.string.plugins_repository_already_installed))
         }
 
         return try {
             val previousById = _uiState.value.scrapers.associateBy { it.id }
-            val (repo, scrapers) = fetchRepositoryData(
+            val (fetchedRepo, fetchedScrapers) = fetchRepositoryData(
                 manifestUrl = manifestUrl,
                 previousScrapers = previousById,
+                cloudStreamOnly = cloudStreamOnly,
             )
+            val repo = if (enableOnInstall) fetchedRepo else fetchedRepo.copy(enabled = false)
+            val scrapers = if (enableOnInstall) {
+                fetchedScrapers
+            } else {
+                fetchedScrapers.map { it.copy(enabled = false) }
+            }
             _uiState.update { state ->
                 state.copy(
                     repositories = state.repositories + repo,
@@ -222,7 +238,9 @@ actual object PluginRepository {
                 )
             }
             persist()
-            scheduleCloudStreamSettingsProbe(_uiState.value.scrapers)
+            if (repo.isCloudStream && enableOnInstall) {
+                scheduleCloudStreamSettingsProbe(scrapers)
+            }
             pushToServer()
             AddPluginRepositoryResult.Success(repo)
         } catch (error: Throwable) {
@@ -232,6 +250,9 @@ actual object PluginRepository {
 
     actual fun removeRepository(manifestUrl: String) {
         initialize()
+        synchronized(refreshLock) {
+            activeRefreshJobs.remove(manifestUrl)?.cancel()
+        }
         _uiState.update { state ->
             state.copy(
                 repositories = state.repositories.filterNot { it.manifestUrl == manifestUrl },
@@ -261,19 +282,21 @@ actual object PluginRepository {
         if (ensureInitialized) {
             initialize()
         }
-        val existingJob = activeRefreshJobs[manifestUrl]
-        if (existingJob?.isActive == true) return
+        val session = synchronized(refreshLock) {
+            val existingJob = activeRefreshJobs[manifestUrl]
+            if (existingJob?.isActive == true) return
+            refreshSession
+        }
 
         markRefreshing(manifestUrl)
-        val session = synchronized(refreshLock) { refreshSession }
         var refreshJob: Job? = null
         refreshJob = scope.launch {
             try {
                 val result = runCatching {
                     val previous = _uiState.value.scrapers.associateBy { it.id }
-                    fetchRepositoryData(manifestUrl, previous)
+                    fetchRepositoryData(manifestUrl, previous, cloudStreamOnly = null)
                 }
-                var shouldProbeAfterRefresh = false
+                var refreshedCsScrapers: List<PluginScraper> = emptyList()
                 synchronized(refreshLock) {
                     // After a profile switch the state belongs to the next profile, whose plugins this
                     // would overwrite. That includes a cancelled refresh, which runCatching lets continue.
@@ -282,9 +305,15 @@ actual object PluginRepository {
                         if (state.repositories.none { it.manifestUrl == manifestUrl }) return@update state
                         result.fold(
                             onSuccess = { (repo, scrapers) ->
-                                shouldProbeAfterRefresh = true
                                 val updatedRepos = state.repositories.map { existing ->
-                                    if (existing.manifestUrl == manifestUrl) repo else existing
+                                    if (existing.manifestUrl == manifestUrl) {
+                                        repo.copy(enabled = existing.enabled)
+                                    } else {
+                                        existing
+                                    }
+                                }
+                                if (repo.isCloudStream) {
+                                    refreshedCsScrapers = scrapers
                                 }
                                 state.copy(
                                     repositories = updatedRepos,
@@ -312,25 +341,99 @@ actual object PluginRepository {
                         pushToServer()
                     }
                 }
-                if (shouldProbeAfterRefresh) {
-                    scheduleCloudStreamSettingsProbe(_uiState.value.scrapers)
+                if (refreshedCsScrapers.isNotEmpty()) {
+                    scheduleCloudStreamSettingsProbe(refreshedCsScrapers)
                 }
             } finally {
-                if (activeRefreshJobs[manifestUrl] === refreshJob) {
-                    activeRefreshJobs.remove(manifestUrl)
+                synchronized(refreshLock) {
+                    if (activeRefreshJobs[manifestUrl] === refreshJob) {
+                        activeRefreshJobs.remove(manifestUrl)
+                    }
                 }
             }
         }
-        activeRefreshJobs[manifestUrl] = refreshJob
+        synchronized(refreshLock) {
+            if (session == refreshSession) {
+                activeRefreshJobs[manifestUrl] = refreshJob
+            } else {
+                refreshJob.cancel()
+            }
+        }
+    }
+
+    actual fun setRepositoryEnabled(manifestUrl: String, enabled: Boolean) {
+        initialize()
+        var toggledRepoIsCloudStream = false
+        var repoScrapers: List<PluginScraper> = emptyList()
+        _uiState.update { state ->
+            var changed = false
+            val nextRepos = state.repositories.map { repo ->
+                if (repo.manifestUrl == manifestUrl && repo.enabled != enabled) {
+                    changed = true
+                    toggledRepoIsCloudStream = repo.isCloudStreamRepo()
+                    repo.copy(enabled = enabled)
+                } else {
+                    repo
+                }
+            }
+            if (!changed) return@update state
+            if (enabled && toggledRepoIsCloudStream) {
+                repoScrapers = state.scrapers.filter { it.repositoryUrl == manifestUrl }
+            }
+            state.copy(repositories = nextRepos)
+        }
+        persist()
+        pushToServer()
+        if (enabled && repoScrapers.isNotEmpty()) {
+            scheduleCloudStreamSettingsProbe(repoScrapers)
+        }
+    }
+
+    actual fun setRepositoryScrapersEnabled(manifestUrl: String, enabled: Boolean) {
+        initialize()
+        var updatedCsScrapers: List<PluginScraper> = emptyList()
+        _uiState.update { state ->
+            var changed = false
+            val nextScrapers = state.scrapers.map { scraper ->
+                if (scraper.repositoryUrl == manifestUrl) {
+                    val target = if (scraper.manifestEnabled) enabled else false
+                    if (scraper.enabled != target) {
+                        changed = true
+                        scraper.copy(enabled = target)
+                    } else {
+                        scraper
+                    }
+                } else {
+                    scraper
+                }
+            }
+            if (!changed) return@update state
+            if (enabled) {
+                updatedCsScrapers = nextScrapers.filter {
+                    it.repositoryUrl == manifestUrl && CloudStreamBridge.isCloudStreamScraper(it)
+                }
+            }
+            state.copy(scrapers = nextScrapers)
+        }
+        persist()
+        if (enabled && updatedCsScrapers.isNotEmpty()) {
+            scheduleCloudStreamSettingsProbe(updatedCsScrapers)
+        }
     }
 
     actual fun toggleScraper(scraperId: String, enabled: Boolean) {
         initialize()
+        var enabledCsScraper: PluginScraper? = null
         _uiState.update { state ->
             state.copy(
                 scrapers = state.scrapers.map { scraper ->
                     if (scraper.id == scraperId) {
-                        scraper.copy(enabled = if (scraper.manifestEnabled) enabled else false)
+                        val nextEnabled = if (scraper.manifestEnabled) enabled else false
+                        scraper.copy(enabled = nextEnabled).also { updated ->
+                            if (nextEnabled && CloudStreamBridge.isCloudStreamScraper(updated)) {
+                                enabledCsScraper = updated
+                            }
+                        }
                     } else {
                         scraper
                     }
@@ -338,12 +441,24 @@ actual object PluginRepository {
             )
         }
         persist()
+        enabledCsScraper?.let { scraper ->
+            scheduleCloudStreamSettingsProbe(listOf(scraper))
+        }
     }
 
     actual fun setPluginsEnabled(enabled: Boolean) {
         initialize()
         _uiState.update { it.copy(pluginsEnabled = enabled) }
         persist()
+    }
+
+    actual fun setCloudStreamEnabled(enabled: Boolean) {
+        initialize()
+        _uiState.update { it.copy(cloudStreamEnabled = enabled) }
+        persist()
+        if (enabled) {
+            scheduleCloudStreamSettingsProbe(_uiState.value.scrapers)
+        }
     }
 
     actual fun setGroupStreamsByRepository(enabled: Boolean) {
@@ -358,10 +473,7 @@ actual object PluginRepository {
 
     actual fun getEnabledScrapersForType(type: String): List<PluginScraper> {
         initialize()
-        if (!_uiState.value.pluginsEnabled) return emptyList()
-        return _uiState.value.scrapers.filter { scraper ->
-            scraper.enabled && scraper.supportsType(type)
-        }
+        return _uiState.value.effectiveEnabledScrapers(type)
     }
 
     actual suspend fun testScraper(scraperId: String): Result<List<PluginRuntimeResult>> {
@@ -453,10 +565,17 @@ actual object PluginRepository {
     private suspend fun fetchRepositoryData(
         manifestUrl: String,
         previousScrapers: Map<String, PluginScraper>,
+        cloudStreamOnly: Boolean?,
     ): Pair<PluginRepositoryItem, List<PluginScraper>> {
         val storageProfileId = currentProfileId
         return withContext(Dispatchers.Default) {
-            val isDirectCs3 = manifestUrl.substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true)
+            val isDirectCs3 = manifestUrl.isDirectCs3Url()
+            if (isDirectCs3 && cloudStreamOnly == false) {
+                error("This is a CloudStream (.cs3) extension. Add it from the CloudStream section.")
+            }
+            if (isDirectCs3 && !CloudStreamBridge.isSupported()) {
+                error("CloudStream extensions are not supported on this platform.")
+            }
             val payload = if (isDirectCs3) {
                 ""
             } else {
@@ -477,16 +596,25 @@ actual object PluginRepository {
                     httpGetText = ::httpGetText,
                 )
                 if (cs3Repo != null) {
+                    if (cloudStreamOnly == false) {
+                        error("This is a CloudStream repository. Add it from the CloudStream section.")
+                    }
                     cs3Repo.second.forEach { csScraper ->
-                        PluginStorage.saveScraperCode(
-                            profileId = storageProfileId,
-                            scraperId = csScraper.id,
-                            code = csScraper.code,
-                            overwrite = true,
-                        )
+                        val previousCode = previousScrapers[csScraper.id]?.code
+                        if (previousCode != csScraper.code || !PluginStorage.hasScraperCode(storageProfileId, csScraper.id)) {
+                            PluginStorage.saveScraperCode(
+                                profileId = storageProfileId,
+                                scraperId = csScraper.id,
+                                code = csScraper.code,
+                                overwrite = true,
+                            )
+                        }
                     }
                     return@withContext cs3Repo
                 }
+            }
+            if (cloudStreamOnly == true) {
+                error("This URL is not a valid CloudStream repository or .cs3 extension.")
             }
             val manifest = PluginManifestParser.parse(payload)
             val baseUrl = manifestUrl.substringBefore("?").removeSuffix("/manifest.json")
@@ -546,6 +674,7 @@ actual object PluginRepository {
                 lastUpdated = currentEpochMillis(),
                 isRefreshing = false,
                 errorMessage = null,
+                isCloudStream = false,
             )
             repo to scrapers
         }
@@ -591,7 +720,7 @@ actual object PluginRepository {
                     PluginPushItem(
                         url = repo.manifestUrl,
                         name = repo.name,
-                        enabled = true,
+                        enabled = repo.enabled,
                         sortOrder = index,
                     )
                 }
@@ -662,11 +791,13 @@ actual object PluginRepository {
     }
 
     private fun cancelActiveRefreshes() {
-        synchronized(refreshLock) { refreshSession++ }
+        val jobsToCancel = synchronized(refreshLock) {
+            refreshSession++
+            activeRefreshJobs.values.toList().also { activeRefreshJobs.clear() }
+        }
         settingsProbeJob?.cancel()
         settingsProbeJob = null
-        activeRefreshJobs.values.forEach(Job::cancel)
-        activeRefreshJobs.clear()
+        jobsToCancel.forEach(Job::cancel)
     }
 
     private fun ensureStateLoadedForProfile(profileId: Int) {
@@ -701,12 +832,16 @@ actual object PluginRepository {
 
     private fun scheduleCloudStreamSettingsProbe(scrapers: List<PluginScraper>) {
         if (!CloudStreamBridge.isSupported()) return
-        if (scrapers.none { CloudStreamBridge.isCloudStreamScraper(it) }) return
+        val currentState = _uiState.value
+        val enabledCsScrapers = currentState.scrapers.filter { scraper ->
+            CloudStreamBridge.isCloudStreamScraper(scraper) && currentState.isScraperEffectivelyEnabled(scraper)
+        }
+        if (enabledCsScrapers.isEmpty()) return
         val session = synchronized(refreshLock) { refreshSession }
         val expectedProfileId = currentProfileId
         settingsProbeJob?.cancel()
         settingsProbeJob = scope.launch {
-            CloudStreamBridge.probeMissingSettingsSupport(scrapers) { batchUpdates ->
+            CloudStreamBridge.probeMissingSettingsSupport(enabledCsScrapers) { batchUpdates ->
                 val isCurrentSession = synchronized(refreshLock) {
                     session == refreshSession && currentProfileId == expectedProfileId
                 }
@@ -754,12 +889,20 @@ actual object PluginRepository {
                 }?.scraper
             }
             ?: emptyList()
+        val csRepoUrls = scrapers
+            .filter(PluginScraper::isCloudStream)
+            .mapTo(mutableSetOf()) { it.repositoryUrl }
         return LoadedPluginState(
             state = PluginsUiState(
                 pluginsEnabled = stored?.pluginsEnabled ?: true,
+                cloudStreamEnabled = stored?.cloudStreamEnabled ?: true,
                 groupStreamsByRepository = stored?.groupStreamsByRepository ?: false,
                 repositories = stored?.repositories
                     ?.map {
+                        val inferredCs = it.isCloudStream ||
+                            it.version.equals("CS3", ignoreCase = true) ||
+                            it.manifestUrl.isDirectCs3Url() ||
+                            it.manifestUrl in csRepoUrls
                         PluginRepositoryItem(
                             manifestUrl = it.manifestUrl,
                             name = it.name,
@@ -769,6 +912,8 @@ actual object PluginRepository {
                             lastUpdated = it.lastUpdated,
                             isRefreshing = false,
                             errorMessage = null,
+                            enabled = it.enabled,
+                            isCloudStream = inferredCs,
                         )
                     }
                     ?: emptyList(),
@@ -778,13 +923,21 @@ actual object PluginRepository {
         )
     }
 
+    private fun String.isDirectCs3Url(): Boolean =
+        substringBefore("?").substringBefore("#").endsWith(".cs3", ignoreCase = true)
+
     private fun dedupeManifestUrls(urls: List<String>): List<String> =
         urls.map(::ensureManifestSuffix).distinct()
 
     private fun ensureManifestSuffix(url: String): String {
-        val path = url.substringBefore("?").trimEnd('/')
-        val query = url.substringAfter("?", "")
-        val withSuffix = if (path.endsWith("/manifest.json")) path else "$path/manifest.json"
+        val withoutFragment = url.trim().substringBefore("#")
+        val path = withoutFragment.substringBefore("?").trimEnd('/')
+        val query = withoutFragment.substringAfter("?", "")
+        val withSuffix = if (path.endsWith(".json", ignoreCase = true) || path.endsWith(".cs3", ignoreCase = true)) {
+            path
+        } else {
+            "$path/manifest.json"
+        }
         return if (query.isEmpty()) withSuffix else "$withSuffix?$query"
     }
 

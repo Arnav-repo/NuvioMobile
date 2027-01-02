@@ -76,6 +76,82 @@ class PluginPersistenceTest {
         assertTrue(restored?.requiresMigration == true)
     }
 
+    @Test
+    fun legacyStoredStateDefaultsCloudStreamAndRepoEnabledToTrue() {
+        val legacyJson = """
+            {
+              "pluginsEnabled": true,
+              "groupStreamsByRepository": false,
+              "repositories": [
+                {
+                  "manifestUrl": "https://example.com/repo.json",
+                  "name": "Legacy CS Repo",
+                  "version": "CS3",
+                  "scraperCount": 1,
+                  "lastUpdated": 123
+                }
+              ],
+              "scrapers": []
+            }
+        """.trimIndent()
+        val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<StoredPluginsState>(legacyJson)
+
+        assertTrue(decoded.cloudStreamEnabled)
+        assertTrue(decoded.repositories.single().enabled)
+        assertFalse(decoded.repositories.single().isCloudStream)
+    }
+
+    @Test
+    fun cloudStreamAndPluginTogglesAreIndependentAndRespectRepoEnabled() {
+        val jsRepo = PluginRepositoryItem(
+            manifestUrl = "https://plugins.example/manifest.json",
+            name = "JS Repo",
+            enabled = true,
+            isCloudStream = false,
+        )
+        val csRepoEnabled = PluginRepositoryItem(
+            manifestUrl = "https://cs.example/repo.json",
+            name = "CS Repo",
+            enabled = true,
+            isCloudStream = true,
+        )
+        val csRepoDisabled = PluginRepositoryItem(
+            manifestUrl = "https://cs2.example/repo.json",
+            name = "Disabled CS Repo",
+            enabled = false,
+            isCloudStream = true,
+        )
+        val jsScraper = pluginScraper("module.exports = {}")
+        val csScraperActive = jsScraper.copy(
+            id = "cs1",
+            repositoryUrl = csRepoEnabled.manifestUrl,
+            filename = "https://cs.example/ext.cs3",
+            formats = listOf("cs3"),
+            code = "CS3::https://cs.example/ext.cs3||Ext||1",
+        )
+        val csScraperInDisabledRepo = csScraperActive.copy(
+            id = "cs2",
+            repositoryUrl = csRepoDisabled.manifestUrl,
+            enabled = true,
+        )
+
+        assertFalse(jsScraper.isCloudStream())
+        assertTrue(csScraperActive.isCloudStream())
+        assertTrue(csRepoEnabled.isCloudStreamRepo())
+        assertFalse(jsRepo.isCloudStreamRepo())
+
+        val state = PluginsUiState(
+            pluginsEnabled = false,
+            cloudStreamEnabled = true,
+            repositories = listOf(jsRepo, csRepoEnabled, csRepoDisabled),
+            scrapers = listOf(jsScraper, csScraperActive, csScraperInDisabledRepo),
+        )
+        assertEquals(listOf("cs1"), state.effectiveEnabledScrapers("movie").map { it.id })
+
+        val csOffState = state.copy(pluginsEnabled = true, cloudStreamEnabled = false)
+        assertEquals(listOf(jsScraper.id), csOffState.effectiveEnabledScrapers("movie").map { it.id })
+    }
+
     private fun pluginScraper(code: String): PluginScraper = PluginScraper(
         id = "https://plugins.example/manifest.json:scraper",
         repositoryUrl = "https://plugins.example/manifest.json",

@@ -176,6 +176,62 @@ class PluginSyncTest {
     }
 
     @Test
+    fun pullFromServerPreservesCloudStreamJsonAndCs3Urls(): Unit = runBlocking {
+        val repoJsonUrl = server.url("/cs/repo.json").toString()
+        val directCs3Url = server.url("/cs/ext.cs3").toString()
+        respond("""[{"url":"$repoJsonUrl","enabled":false},{"url":"$directCs3Url","enabled":true}]""")
+
+        PluginRepository.pullFromServer(1)
+
+        val repos = PluginRepository.uiState.value.repositories
+        assertEquals(listOf(repoJsonUrl, directCs3Url), repos.map { it.manifestUrl })
+        assertEquals(listOf(false, true), repos.map { it.enabled })
+        assertTrue(repos[1].isCloudStream)
+        val pullRequest = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("GET", pullRequest.method)
+        assertEquals("/rest/v1/plugins", pullRequest.requestUrl?.encodedPath)
+    }
+
+    @Test
+    fun setRepositoryEnabledPersistsPushesAndControlsActiveScrapers(): Unit = runBlocking {
+        seedPlugins()
+        respond("{}")
+
+        PluginRepository.setRepositoryEnabled(manifestUrl, false)
+
+        val request = assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+        assertEquals("POST", request.method)
+        assertEquals("/rest/v1/rpc/sync_push_plugins", request.requestUrl?.encodedPath)
+        assertTrue(request.body.readUtf8().contains("\"enabled\":false"))
+        assertTrue(PluginRepository.getEnabledScrapersForType("movie").isEmpty())
+        assertTrue(PluginRepository.uiState.value.scrapers.single().enabled)
+
+        respond("{}")
+        PluginRepository.setRepositoryEnabled(manifestUrl, true)
+        assertEquals(1, PluginRepository.getEnabledScrapersForType("movie").size)
+    }
+
+    @Test
+    fun addRepositoryWithEnableOnInstallFalseInstallsDisabled(): Unit = runBlocking {
+        respond(
+            """{"name":"Disabled On Install","version":"1","scrapers":[{"id":"s1","name":"S1","version":"1","filename":"s1.js"}]}""",
+        )
+        respond("module.exports = {}")
+        respond("{}")
+
+        val result = PluginRepository.addRepository(
+            rawUrl = manifestUrl,
+            enableOnInstall = false,
+            cloudStreamOnly = false,
+        )
+
+        assertTrue(result is AddPluginRepositoryResult.Success)
+        assertEquals(false, PluginRepository.uiState.value.repositories.single().enabled)
+        assertEquals(false, PluginRepository.uiState.value.scrapers.single().enabled)
+        assertTrue(PluginRepository.getEnabledScrapersForType("movie").isEmpty())
+    }
+
+    @Test
     fun emptyRemoteRemovesCachedAddonsWithoutUploadingAndStaysEmptyAfterReload(): Unit = runBlocking {
         AddonStorage.saveInstalledAddonUrls(1, listOf(manifestUrl))
         AddonStorage.saveAddonEnabledStates(1, mapOf(manifestUrl to false))

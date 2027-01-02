@@ -22,7 +22,11 @@ actual object PluginRepository {
 
     actual suspend fun pullFromServer(profileId: Int) = Unit
 
-    actual suspend fun addRepository(rawUrl: String): AddPluginRepositoryResult =
+    actual suspend fun addRepository(
+        rawUrl: String,
+        enableOnInstall: Boolean,
+        cloudStreamOnly: Boolean?,
+    ): AddPluginRepositoryResult =
         AddPluginRepositoryResult.Error(getString(Res.string.plugins_error_unavailable_build))
 
     actual fun removeRepository(manifestUrl: String) = Unit
@@ -31,9 +35,15 @@ actual object PluginRepository {
 
     actual fun refreshRepository(manifestUrl: String, pushAfterRefresh: Boolean) = Unit
 
+    actual fun setRepositoryEnabled(manifestUrl: String, enabled: Boolean) = Unit
+
+    actual fun setRepositoryScrapersEnabled(manifestUrl: String, enabled: Boolean) = Unit
+
     actual fun toggleScraper(scraperId: String, enabled: Boolean) = Unit
 
     actual fun setPluginsEnabled(enabled: Boolean) = Unit
+
+    actual fun setCloudStreamEnabled(enabled: Boolean) = Unit
 
     actual fun setGroupStreamsByRepository(enabled: Boolean) = Unit
 

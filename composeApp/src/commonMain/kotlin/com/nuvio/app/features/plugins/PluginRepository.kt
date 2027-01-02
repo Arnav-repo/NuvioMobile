@@ -15,7 +15,11 @@ expect object PluginRepository {
 
     suspend fun pullFromServer(profileId: Int)
 
-    suspend fun addRepository(rawUrl: String): AddPluginRepositoryResult
+    suspend fun addRepository(
+        rawUrl: String,
+        enableOnInstall: Boolean = true,
+        cloudStreamOnly: Boolean? = null,
+    ): AddPluginRepositoryResult
 
     fun removeRepository(manifestUrl: String)
 
@@ -23,9 +27,15 @@ expect object PluginRepository {
 
     fun refreshRepository(manifestUrl: String, pushAfterRefresh: Boolean = false)
 
+    fun setRepositoryEnabled(manifestUrl: String, enabled: Boolean)
+
+    fun setRepositoryScrapersEnabled(manifestUrl: String, enabled: Boolean)
+
     fun toggleScraper(scraperId: String, enabled: Boolean)
 
     fun setPluginsEnabled(enabled: Boolean)
+
+    fun setCloudStreamEnabled(enabled: Boolean)
 
     fun setGroupStreamsByRepository(enabled: Boolean)
 
