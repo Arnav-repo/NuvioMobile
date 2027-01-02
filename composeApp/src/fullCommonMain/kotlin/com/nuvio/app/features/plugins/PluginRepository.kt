@@ -209,8 +209,21 @@ actual object PluginRepository {
     ): AddPluginRepositoryResult {
         initialize()
         val manifestUrl = try {
-            normalizeManifestUrl(rawUrl)
-        } catch (error: IllegalArgumentException) {
+            val trimmed = rawUrl.trim()
+            require(trimmed.isNotEmpty()) { getString(Res.string.plugins_error_enter_repo_url) }
+            val shouldResolveCs = CloudStreamBridge.isSupported() &&
+                (cloudStreamOnly == true || isCloudStreamRepoSchemeOrShortCode(trimmed))
+            if (shouldResolveCs) {
+                if (cloudStreamOnly == false) {
+                    return AddPluginRepositoryResult.Error(
+                        "This looks like a CloudStream shortcode or repo link. Add it from the CloudStream section.",
+                    )
+                }
+                CloudStreamBridge.resolveRepoInput(trimmed)
+            } else {
+                normalizeManifestUrl(trimmed)
+            }
+        } catch (error: Throwable) {
             return AddPluginRepositoryResult.Error(error.message ?: getString(Res.string.plugins_error_enter_valid_url))
         }
 

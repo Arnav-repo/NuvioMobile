@@ -17,6 +17,9 @@ internal object CloudStreamBridge {
     suspend fun httpGetTextWithDoh(url: String): String =
         error("CloudStream extensions are not supported on iOS")
 
+    suspend fun resolveRepoInput(rawInput: String): String =
+        rawInput.trim()
+
     suspend fun openPluginSettings(scraper: PluginScraper): CloudStreamSettingsOutcome =
         CloudStreamSettingsOutcome.Error("CloudStream extensions are not supported on iOS")
 

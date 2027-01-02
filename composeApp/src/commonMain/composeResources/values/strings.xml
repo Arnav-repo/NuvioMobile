@@ -2426,7 +2426,7 @@
     <string name="cloudstream_enable_globally_title">Enable CloudStream extensions</string>
     <string name="cloudstream_enable_globally_desc">Use installed CloudStream (.cs3) extensions during stream discovery.</string>
     <string name="cloudstream_section_add_repo">ADD CLOUDSTREAM REPO</string>
-    <string name="cloudstream_input_placeholder">CloudStream repo.json, plugins.json, or .cs3 URL</string>
+    <string name="cloudstream_input_placeholder">Repo URL, shortcode (e.g. Multi / !code), or .cs3 URL</string>
     <string name="cloudstream_button_install_repo">Install CloudStream Repo</string>
     <string name="cloudstream_section_installed_repos">CLOUDSTREAM REPOSITORIES</string>
     <string name="cloudstream_empty_repos_title">No CloudStream repositories installed yet.</string>

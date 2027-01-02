@@ -110,6 +110,77 @@ internal object CloudStreamBridge {
         httpGetSimple(url)
     }
 
+    suspend fun resolveRepoInput(rawInput: String): String = withContext(Dispatchers.IO) {
+        when (val parsed = parseCloudStreamRepoInput(rawInput)) {
+            is CloudStreamRepoInput.Invalid -> error(parsed.message)
+            is CloudStreamRepoInput.DirectUrl -> parsed.url
+            is CloudStreamRepoInput.ShortCode -> {
+                PluginStorage.appContext?.let(::ensureHostContext)
+                resolveShortCodeUrl(parsed.code, parsed.lookupUrl)
+            }
+        }
+    }
+
+    private fun resolveShortCodeUrl(code: String, initialLookupUrl: String): String {
+        val baseClient = sharedHttpClient ?: PluginStorage.appContext?.let(::ensureSharedHttpClient)
+        val noRedirectClient = baseClient?.newBuilder()
+            ?.followRedirects(false)
+            ?.followSslRedirects(false)
+            ?.build()
+
+        var currentUrl = initialLookupUrl
+        repeat(4) {
+            val location = fetchRedirectLocation(currentUrl, noRedirectClient)
+            if (location.isNullOrBlank()) {
+                if (it == 0) {
+                    error("Shortcode '$code' was not found or expired.")
+                }
+                return currentUrl.substringBefore("#")
+            }
+            val resolved = resolveLocationUrl(currentUrl, location)
+            if (isInvalidShortCodeRedirect(resolved)) {
+                error("Shortcode '$code' was not found or expired.")
+            }
+            if (!isCloudStreamShortLinkUrl(resolved)) {
+                return resolved.substringBefore("#")
+            }
+            currentUrl = resolved
+        }
+        error("Shortcode '$code' redirected too many times.")
+    }
+
+    private fun fetchRedirectLocation(urlStr: String, client: OkHttpClient?): String? {
+        if (client != null) {
+            val req = Request.Builder()
+                .url(urlStr)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                return if (resp.code in 300..399) resp.header("Location") else null
+            }
+        }
+        val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            instanceFollowRedirects = false
+            setRequestProperty("User-Agent", USER_AGENT)
+        }
+        return try {
+            if (conn.responseCode in 300..399) conn.getHeaderField("Location") else null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun resolveLocationUrl(baseUrl: String, location: String): String {
+        val trimmed = location.trim()
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        return runCatching { java.net.URL(java.net.URL(baseUrl), trimmed).toString() }
+            .getOrDefault(trimmed)
+    }
+
     fun resolveCachedSettingsFlags(scrapers: List<PluginScraper>): Map<String, Boolean> {
         val context = PluginStorage.appContext ?: return emptyMap()
         val updates = mutableMapOf<String, Boolean>()
