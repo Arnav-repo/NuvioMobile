@@ -40,6 +40,19 @@ jobs:
             touch local.properties
           fi
 
+      - name: Restore persistent debug keystore
+        env:
+          CS3_DEBUG_KEYSTORE_BASE64: ${{ secrets.CS3_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$CS3_DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing CS3_DEBUG_KEYSTORE_BASE64 secret — APK would get a random signing key."
+            exit 1
+          fi
+          mkdir -p "$HOME/.android"
+          printf '%s' "$CS3_DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
+          test -s "$HOME/.android/debug.keystore"
+
       - name: Build Full Debug APK
         run: ./gradlew :androidApp:assembleFullDebug --stacktrace
 
