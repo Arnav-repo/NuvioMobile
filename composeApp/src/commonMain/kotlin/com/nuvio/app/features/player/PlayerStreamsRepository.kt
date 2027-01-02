@@ -418,6 +418,18 @@ object PlayerStreamsRepository {
                         if (!completion.error.isNullOrBlank() && pluginFirstErrorByAddonId[completion.addonId].isNullOrBlank()) {
                             pluginFirstErrorByAddonId[completion.addonId] = completion.error
                         }
+                        val badgedStreams = if (completion.streams.isEmpty()) {
+                            emptyList()
+                        } else {
+                            badges.present(
+                                AddonStreamGroup(
+                                    addonName = completion.addonId,
+                                    addonId = completion.addonId,
+                                    streams = completion.streams,
+                                    isLoading = false,
+                                ),
+                            ).streams
+                        }
 
                         stateFlow.update { current ->
                             val updated = StreamAutoPlaySelector.orderAddonStreams(
@@ -425,10 +437,10 @@ object PlayerStreamsRepository {
                                     if (group.addonId != completion.addonId) {
                                         group
                                     } else {
-                                        val mergedStreams = if (completion.streams.isEmpty()) {
+                                        val mergedStreams = if (badgedStreams.isEmpty()) {
                                             group.streams
                                         } else {
-                                            (group.streams + completion.streams).sortedForGroupedDisplay()
+                                            (group.streams + badgedStreams).sortedForGroupedDisplay()
                                         }
                                         val stillLoading = remaining > 0
                                         val finalError = if (mergedStreams.isEmpty() && !stillLoading) {
